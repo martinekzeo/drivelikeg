@@ -22,7 +22,7 @@ jobs:
       - run: npm ci
       - run: npm run build
         env:
-          VITE_SERVER_URL: https://drivelikeg-game-kenlrt-81a886-84-75-62-5.sslip.io
+          VITE_SERVER_URL: https://drive.kuzel.dev
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist
