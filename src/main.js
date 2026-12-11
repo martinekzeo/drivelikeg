@@ -29,7 +29,7 @@ renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.0;
 renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = settings.quality === 'low' ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
+renderer.shadowMap.type = THREE.PCFShadowMap;
 
 const basePixelRatio = () => Math.min(window.devicePixelRatio || 1, settings.q(1, 1.5, 2));
 let resScale = 1;
@@ -79,6 +79,7 @@ function placeCar(spec, paint) {
   scene.add(carView.object3D);
   prevPos.copy(vehicle.position);
   prevQuat.copy(vehicle.quaternion);
+  rig.carInfo = carView.info;
   rig.snap();
 }
 
@@ -119,6 +120,7 @@ ui.onStart = async (cfg) => {
   ui.showHud();
 };
 
+ui.onPreviewTimeOfDay = (t) => world.setTimeOfDay(t);
 ui.onResume = () => resume();
 ui.onRestart = () => {
   vehicle.reset(world.spawn.position, world.spawn.heading);
@@ -186,6 +188,8 @@ function frame(now) {
     if (input.consume('pause')) { pause(); }
     if (input.consume('reset')) resetCarToTrack();
     if (input.consume('camera')) ui.toast(rig.next());
+    if (input.consume('shiftUp')) vehicle.shiftUp();
+    if (input.consume('shiftDown')) vehicle.shiftDown();
   } else if (state === 'paused') {
     if (input.consume('pause')) resume();
   }

@@ -106,7 +106,7 @@ export class CameraRig {
     } else {
       // hood / bumper: rigid to the body
       if (m === 'hood') _off.set(0, d.height - d.cgHeight - 0.22, -d.length * 0.12);
-      else _off.set(0, d.groundClearance + 0.42 - d.cgHeight, -d.length * 0.5 - 0.05);
+      else _off.set(0, d.groundClearance + 0.42 - d.cgHeight, (this.carInfo && this.carInfo.zF != null ? this.carInfo.zF : -d.length * 0.5) - 0.05);
       _off.applyQuaternion(pose.quaternion);
       this.camera.position.copy(pose.position).add(_off);
       _q.copy(pose.quaternion);
