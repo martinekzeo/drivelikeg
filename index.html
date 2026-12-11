@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DRIVE LIKE G</title>
+  <meta name="theme-color" content="#0b0d12" />
+  <style>
+    html, body { margin: 0; height: 100%; background: #0b0d12; overflow: hidden; }
+    #game { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; outline: none; }
+    #ui { position: fixed; inset: 0; pointer-events: none; }
+    #loading { position: fixed; inset: 0; display: grid; place-items: center; background: #0b0d12; color: #fff;
+      font: 800 italic 14px/1.2 system-ui, -apple-system, Segoe UI, sans-serif; letter-spacing: .2em; transition: opacity .6s; z-index: 10; }
+    #loading.done { opacity: 0; pointer-events: none; }
+    #loading .logo { font-size: 44px; letter-spacing: .04em; }
+    #loading .logo b { color: #ff3b3b; }
+    #loading .bar { width: 220px; height: 3px; margin: 18px auto 10px; background: #222; overflow: hidden; border-radius: 2px; }
+    #loading .bar i { display: block; height: 100%; width: 40%; background: #ff3b3b; animation: ld 1s ease-in-out infinite; }
+    #loading .msg { opacity: .6; font-weight: 600; font-style: normal; text-align: center; }
+    @keyframes ld { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+  </style>
+</head>
+<body>
+  <canvas id="game" tabindex="0"></canvas>
+  <div id="ui"></div>
+  <div id="loading"><div><div class="logo">DRIVE LIKE <b>G</b></div><div class="bar"><i></i></div><div class="msg">NAČÍTÁM TRAŤ…</div></div></div>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+{
+  "name": "drivelikeg",
+  "version": "0.1.0",
+  "private": true,
+  "description": "DRIVE LIKE G – browser driving game (Three.js), runs in Chrome on a MacBook Air.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host",
+    "build": "vite build",
+    "preview": "vite preview --host",
+    "simtest": "node tools/simtest.mjs"
+  },
+  "dependencies": {
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "vite": "^8.4.2"
+  }
+}
