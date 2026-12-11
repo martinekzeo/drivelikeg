@@ -18,7 +18,7 @@
 </head>
 <body>
   <main>
-    <h1>Audio lab – sample-based engines</h1>
+    <h1>Audio lab – engines, speed feel, mix</h1>
     <div class="row" id="cars"></div>
     <div class="row">
       <button id="sweep">RPM sweep (idle → limiter → overrun)</button>
@@ -28,14 +28,21 @@
       <label>throttle <input type="range" id="thr" min="0" max="100" value="0" /></label>
     </div>
     <div class="row">
-      <label><input type="checkbox" id="cockpit" /> cockpit</label>
+      <label><input type="checkbox" id="cockpit" checked /> cockpit (default camera)</label>
       <label>tunnel <input type="range" id="tunnel" min="0" max="100" value="0" /></label>
       <label>squeal <input type="range" id="skid" min="0" max="100" value="0" /></label>
-      <label>speed <input type="range" id="speed" min="0" max="95" value="0" /> m/s</label>
-      <label><input type="checkbox" id="offroad" /> gravel</label>
+      <label>speed <input type="range" id="speed" min="0" max="125" value="0" /> m/s (<span id="kmh">0</span> km/h)</label>
+      <label>surface <select id="surface"><option>asphalt</option><option>concrete</option><option>curb</option><option>grass</option><option>dirt</option><option>sand</option></select></label>
+    </div>
+    <div class="row">
+      <button id="scenario">▶ 30 s highway scenario (countdown, passes, tunnel)</button>
+      <button id="countdown">countdown 3·2·1·GO</button>
+      <button id="pass">car pass (45 m/s, left)</button>
+      <button id="passTruck">truck pass (right)</button>
+      <button id="passFast">fast pass (90 m/s)</button>
+      <button id="nearMiss">near miss</button>
       <button id="horn">horn (hold)</button>
       <button id="impact">impact</button>
-      <button id="pass">pass-by</button>
       <button id="remote">remote car fly-by</button>
     </div>
     <div class="row">
@@ -43,7 +50,9 @@
       <span id="status"></span>
     </div>
     <canvas id="plot" width="1060" height="220"></canvas>
-    <pre id="out">Click a car, then "RPM sweep". Offline analysis renders every engine through an OfflineAudioContext and reports levels.</pre>
+    <pre id="out">Click a car, then "RPM sweep" or the scenario (set the speed slider for wind/road). Toggle cockpit to compare the
+insulated cabin with the exterior camera. Offline analysis renders every engine sweep and the scenario mix (cockpit +
+exterior, full mix and stems) through an OfflineAudioContext and reports levels and spectral balance.</pre>
   </main>
   <script>
     window.addEventListener('error', (e) => { document.getElementById('out').textContent += '\nERROR: ' + e.message + ' @' + (e.filename || '') + ':' + e.lineno; });

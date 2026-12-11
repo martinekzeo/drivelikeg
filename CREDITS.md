@@ -28,8 +28,9 @@ CC BY 3.0 sources require attribution; CC0 sources are credited as a courtesy.
 | Big backfire | [BACKFIRE](https://freesound.org/people/CeebFrack/sounds/105351/) | CeebFrack | CC0 1.0 |
 
 Synthesised in code (no recordings): turbo whistle/hiss, blow-off valve (`bov*.ogg`, generated offline),
-wind, road roar, off-road rumble/gravel, kerb rumble, pass-by whooshes, tunnel reverb impulse response and the
-UI clicks (`src/audio/uiSounds.js`). The horn loop is resynthesised from the measured partials of the 190E horn.
+wind, road roar and cabin hum, off-road rumble/gravel, kerb rumble, pass-by whooshes and air-pressure thumps,
+near-miss accents, the tonal engine layer blended under the recordings, tunnel reverb impulse response, race
+countdown beeps and the UI clicks (`src/audio/uiSounds.js`). The horn loop is resynthesised from the measured partials of the 190E horn.
 
 ## Cars & tyre FX (agent C)
 

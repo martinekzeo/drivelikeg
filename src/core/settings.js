@@ -12,6 +12,7 @@ const DEFAULTS = {
   trafficDensity: 0.6,
   steerSensitivity: 1,
   lastMap: 'city',
+  camera: 'cockpit',
 };
 
 function guessQuality() {

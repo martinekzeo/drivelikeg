@@ -13,12 +13,17 @@
 //   * driver aids for keyboard drifting: counter-steer assist (only beyond a few degrees of slide) + yaw damping
 //     while a slide grows; highway aids: speed-sensitive lock sized to ~80 % of the grip, stiffer rear tyres
 //     (linear-range understeer), ESC-like yaw-rate tracking above ~100 km/h (no tank-slappers), straight-line
-//     traction aid up to ~160 km/h (TUNING)
+//     traction aid up to ~160 km/h, highway traction control above ~120 km/h (combined slip capped, so 500-1100 kW
+//     pull cleanly through every gear without power oversteer), slip-angle steering margin shrinking above 250 km/h
+//     (calm keyboard lane changes at 350-450 km/h) (TUNING)
+//   * suspension ground rate = min(local plane slope × speed, finite difference of the sampled height): exact on
+//     smooth roads, no aliasing kicks from expansion joints / kerbs shorter than one step at 400 km/h
 //   * horizontal collisions via world.collide() (3 circles along the body, swept in sub-steps so nothing tunnels at
-//     330 km/h), resolved against kinematic obstacles with RELATIVE velocity (traffic, other players, walls), with
+//     450 km/h), resolved against kinematic obstacles with RELATIVE velocity (traffic, other players, walls), with
 //     Coulomb friction (wall scrapes slow you, do not stop you); body-ground contact (box corners)
 //   * multi-level ground: every world.sample() passes the probe's world y as yHint (bridges / tunnels / interchanges)
 //   * setSpec(spec): live swap of a tuned spec (garage) without touching the pose
+//   * reset(position, heading, speed): rolling start (velocity, wheel spin, cruise gear + rpm, aero-loaded suspension)
 //   * NaN / explosion guard (restores last safe pose)
 //
 // Conventions (CONTRACTS.md): body forward = -Z, right = +X, up = +Y, origin = CoM. Wheels 0 FL, 1 FR, 2 RL, 3 RR.
@@ -49,11 +54,15 @@ export const TUNING = {
   ackermann: 0.5,        // 0 = parallel steer, 1 = full Ackermann
   steerRefSpeed: 20,     // m/s (~72 km/h) at which steering lock = maxAngle × steering.highSpeedFactor
   steerSlipMargin: 0.2,  // high-speed lock floor: geometric angle for steerGripUse × grip + this × peakSlipAngle
+  steerMarginSpeed: 70,  // m/s (~250 km/h): above this the slip-angle margin shrinks ∝ 1/v (min 0.6×) – calm 350-450 km/h lane changes
   rearSlipStiff: 0.8,    // rear peak slip angle = front × this (stiffer rear = stable linear-range understeer)
   rearGrip: 1.0,         // rear tyre grip multiplier (wider rear tyres)
   steerGripUse: 0.8,     // fraction of the tyre grip a full keyboard lock asks for at high speed
   driveEfficiency: 0.88, // gearbox + diff losses
   launchMaxSpeed: 45,    // m/s: launch control / straight-line traction aid active below this (not while steering)
+  tcSpeed: 33,           // m/s (~120 km/h): above this a highway traction control is always on (also while steering)
+  tcRho: 0.95,           // ... it keeps the driven tyres' COMBINED slip below this × peak (lateral grip stays, no
+                         //     power oversteer / wheelspin-hunting gearbox with 700+ kW at 200 km/h); 0 = off
 };
 
 // Low-speed tyre stabilisation.
@@ -144,6 +153,7 @@ export class Vehicle {
         _wx: 0, _wy: 0, _wz: 0, // world wheel centre at rest compression
         _grip: 1, _rolling: 0.015,
         _anchored: false, _ancX: 0, _ancY: 0, _ancZ: 0,
+        _hPrev: 0, _hValid: false, // ground height under the hub last step (suspension ground rate)
         _driveT: 0,
       });
     }
@@ -263,29 +273,63 @@ export class Vehicle {
   // Public API
   // ------------------------------------------------------------------------------------------------
 
-  /** Place the car resting on the ground at `position` (a ground point) facing `heading`, zero velocities. */
-  reset(position, heading) {
+  /**
+   * Place the car on the ground at `position` (a ground point) facing `heading`.
+   * `speed` (m/s, optional, forward; rolling start): velocity along the heading, wheels spinning at road speed (zero
+   * slip → no skid marks), the gear a driver would cruise in (auto and manual) with the matching rpm and the clutch
+   * engaged, suspension at its static equilibrium including the downforce at that speed (no first-frame jolt).
+   */
+  reset(position, heading, speed = 0) {
+    const spec = this.spec, d = spec.dims;
+    speed = Number.isFinite(+speed) ? Math.max(0, +speed) : 0;
     const s = this._sample(position.x, position.z, Number.isFinite(position.y) ? position.y + 0.5 : Infinity);
     const n = s.normal;
-    // Orientation: heading about world Y, then tilted to match the ground normal.
+    // Downforce sink per axle at this speed (static equilibrium: spring force = weight share + downforce share).
+    const df = 0.5 * AIR_DENSITY * (spec.aero.downforce || 0) * speed * speed;
+    const bal = spec.aero.balance ?? d.frontWeight;
+    const sinkF = df * bal / 2 / spec.suspension.stiffness[0];
+    const sinkR = df * (1 - bal) / 2 / spec.suspension.stiffness[1];
+    const zf = this.wheels[0].anchor.z, zr = this.wheels[2].anchor.z;
+    const sinkCoM = sinkR + (sinkF - sinkR) * zr / (zr - zf);
+    // Orientation: heading about world Y, pitched by the downforce balance, then tilted to the ground normal.
     this.quaternion.setFromAxisAngle(_up, heading || 0);
     _qTmp.setFromUnitVectors(_up, _vTmp.set(n.x, n.y, n.z).normalize());
     this.quaternion.premultiply(_qTmp);
     const ground = Number.isFinite(s.height) ? s.height : position.y;
     // CoM sits cgHeight above the ground along the normal (suspension at static compression).
-    this.position.set(position.x, ground, position.z).addScaledVector(_vTmp, this.spec.dims.cgHeight + 0.01);
-    this.velocity.set(0, 0, 0);
+    this.position.set(position.x, ground, position.z).addScaledVector(_vTmp, d.cgHeight + (speed > 0 ? -sinkCoM : 0.01));
+    // Velocity along the road (forward projected on the ground plane, before the aero pitch is added).
+    _vTmp.set(0, 0, -1).applyQuaternion(this.quaternion);
+    this.velocity.copy(_vTmp).multiplyScalar(speed);
+    if (sinkF !== sinkR) this.quaternion.multiply(_qTmp.setFromAxisAngle(_vTmp.set(1, 0, 0), -(sinkF - sinkR) / (zr - zf)));
     this.angularVelocity.set(0, 0, 0);
-    this.speed = 0;
-    this.rpm = this.spec.engine.idleRpm;
-    this.gear = 1;
+    this.speed = speed;
     this.throttle = 0; this.brake = 0; this.steerAngle = 0;
     this._shiftTimer = 0; this._shiftCooldown = 0; this._reverseHold = 0;
-    this._clutchLocked = false; this._limiterTimer = 0;
+    this._limiterTimer = 0;
     this.shifting = false; this.limiter = false; this.slipAngleBody = 0; this.lateralG = 0;
     for (const w of this.wheels) {
-      w.offset = 0; w.angularVelocity = 0; w.steer = 0; w.load = w._staticLoad; w.slipRatio = 0; w.slipAngle = 0;
-      w.skid = 0; w._anchored = false; w._o = 0; w._fs = 0; w.contact = true;
+      const sink = w._front ? sinkF : sinkR;
+      w.offset = speed > 0 ? sink : 0; w.angularVelocity = speed / w._radius; w.steer = 0;
+      w.load = w._staticLoad + sink * w._k; w.slipRatio = 0; w.slipAngle = 0;
+      w.skid = 0; w._anchored = false; w._o = w.offset; w._fs = w.load; w.contact = true; w._hValid = false;
+    }
+    if (speed > 0.5) {
+      // Cruise gear: the highest gear that keeps the engine above ~1/3 of its range (no lugging, no kick-down at
+      // part throttle; full throttle at GO kicks down like a real auto). Same choice for the manual gearbox.
+      const eng = spec.engine;
+      const minRpm = eng.idleRpm + (eng.redline - eng.idleRpm) * 0.32;
+      let g = this.nGears;
+      while (g > 1 && speed / d.wheelRadius * this._gearRatio(g) * RPM_PER_RADS < minRpm) g--;
+      while (g < this.nGears && speed / d.wheelRadius * this._gearRatio(g) * RPM_PER_RADS > eng.redline * 0.97) g++;
+      this.gear = g;
+      this.rpm = clamp(speed / d.wheelRadius * this._gearRatio(g) * RPM_PER_RADS, eng.idleRpm, eng.maxRpm);
+      this._clutchLocked = true;
+      this._shiftCooldown = 0.3;
+    } else {
+      this.gear = 1;
+      this.rpm = spec.engine.idleRpm;
+      this._clutchLocked = false;
     }
     this._safePos.copy(this.position);
     this._safeQuat.copy(this.quaternion);
@@ -383,7 +427,7 @@ export class Vehicle {
       const vr = vAbs / TUNING.steerRefSpeed;
       const geo = d.wheelbase * TUNING.steerGripUse * spec.tires.grip * GRAVITY / Math.max(vAbs * vAbs, 1);
       const lock = Math.min(st.maxAngle, Math.max(st.maxAngle / (1 + (1 / st.highSpeedFactor - 1) * vr * vr),
-        geo + spec.tires.peakSlipAngle * TUNING.steerSlipMargin));
+        geo + spec.tires.peakSlipAngle * TUNING.steerSlipMargin * clamp(TUNING.steerMarginSpeed / Math.max(vAbs, 1), 0.6, 1)));
       let target = steerIn * lock;
       if (vFwd > 3) {
         // Counter-steer assist: point the front wheels a bit toward the direction of travel.
@@ -438,11 +482,20 @@ export class Vehicle {
       if (o >= -w._droop) {
         w.contact = true;
         w.offset = o < w._bump ? o : w._bump;
-        // Compression velocity from the hub point velocity along the ground normal.
+        // Compression velocity = hub vertical velocity minus the ground's vertical rate under the hub. The ground rate
+        // of the local plane (slope × speed) is exact on smooth roads but aliases on features shorter than one step
+        // (an expansion joint at 400 km/h = 0.9 m/step: one sample on its flank → a 10+ m/s damper kick → airborne);
+        // the finite difference of the sampled height is what the hub really has to follow → take the smaller one
+        // (equal on smooth slopes; a level switch in the sampled height cannot spike it either).
         const pvx = v.x + (av.y * oz - av.z * oy);
         const pvy = v.y + (av.z * ox - av.x * oz);
         const pvz = v.z + (av.x * oy - av.y * ox);
-        const compVel = -(pvx * nx + pvy * ny + pvz * nz) / un;
+        let dh = -(pvx * nx + pvz * nz) / ny;
+        if (w._hValid) {
+          const dhF = (s.height - w._hPrev) / dt;
+          if (Math.abs(dhF) < Math.abs(dh)) dh = dhF;
+        }
+        const compVel = -(pvy - dh) * ny / un;
         let fs = w._k * (w._x0 + w.offset) + w._c * compVel;
         if (o > w._bump) {
           // Progressive bump stop.
@@ -459,6 +512,7 @@ export class Vehicle {
         w.offset += (-w._droop - w.offset) * Math.min(1, dt * 30);
         w.contactPoint.set(wx - ux * (w._radius + w._droop), wy - uy * (w._radius + w._droop), wz - uz * (w._radius + w._droop));
       }
+      w._hPrev = s.height; w._hValid = true;
     }
     // Anti-roll bars.
     for (let ax = 0; ax < 2; ax++) {
@@ -530,9 +584,11 @@ export class Vehicle {
     // 0/undefined = off; 1.0 = clean launch, ~1.5 = smoky). Active in straight-line pulls below ~160 km/h; holding
     // the brake together with the throttle disables it → burnout. Implemented as a velocity-level clamp on the
     // driven wheels' spin (in the tyre loop below): exact and unconditionally stable.
+    // Above TUNING.tcSpeed a highway traction control (same clamp, on the combined slip) is always on.
     const lc = eng.launchSlip || 0;
-    const lcActive = lc > 0 && thr > 0.05 && this.gear !== 0 && !disengaged && brk < 0.05 && vAbs < TUNING.launchMaxSpeed &&
-      Math.abs(steerIn) < 0.25;
+    const tcBase = lc > 0 && thr > 0.05 && this.gear !== 0 && !disengaged && brk < 0.05;
+    const lcActive = tcBase && vAbs < TUNING.launchMaxSpeed && Math.abs(steerIn) < 0.25;
+    const tcActive = tcBase && TUNING.tcRho > 0 && vAbs > TUNING.tcSpeed;
     // Reverse speed limiter.
     if (this.gear === -1 && engineTorque > 0) {
       engineTorque *= 0.6; // gentle reverse
@@ -653,9 +709,12 @@ export class Vehicle {
       let locked = false;
       if (Math.abs(wa) <= resist) { w.angularVelocity = 0; locked = (Tfoot + Thand) > 0; }
       else w.angularVelocity = wa - Math.sign(wa) * resist;
-      if (lcActive && w._driveShare > 0) {
+      if ((lcActive || tcActive) && w._driveShare > 0) {
         // Launch control: excess torque is absorbed by the (slipping) clutch, the wheel spins at most at lc × peak.
-        const lim = lc * peakSR * vden;
+        // Highway TC: longitudinal slip limited so that the combined slip stays <= tcRho (keeps the lateral grip).
+        let sxLim = lcActive ? lc : 1e9;
+        if (tcActive) sxLim = Math.min(sxLim, Math.sqrt(Math.max(0.04, TUNING.tcRho * TUNING.tcRho - sy * sy)));
+        const lim = sxLim * peakSR * vden;
         const wMax = (vL + lim) / rad, wMin = (vL - lim) / rad;
         if (this.gear > 0 && w.angularVelocity > wMax) w.angularVelocity = wMax;
         else if (this.gear < 0 && w.angularVelocity < wMin) w.angularVelocity = wMin;
@@ -858,12 +917,16 @@ export class Vehicle {
     const rpmGround = sp / r * this._gearRatio(this.gear) * RPM_PER_RADS;
     const span = eng.redline - eng.idleRpm;
     const upRpm = eng.idleRpm + span * (0.5 + 0.5 * thr); // full throttle → shift at the redline
+    const downRpm = eng.idleRpm + span * (0.22 + 0.3 * thr);
     if (this.gear < this.nGears && this.rpm > upRpm && rpmGround > upRpm * 0.75) {
+      // The next gear must land clear of the kick-down point at the ROAD speed (launch slip / TC wheelspin makes
+      // the engine rpm read high – shifting on it alone hunts 2-3-2 on wide-ratio boxes).
       const rpmNext = rpmGround * this._gearRatio(this.gear + 1) / this._gearRatio(this.gear);
-      if (rpmNext > eng.idleRpm * 1.05) { this._startShift(this.gear + 1); return; }
+      if (rpmNext > eng.idleRpm * 1.05 && (rpmNext > downRpm * 1.04 || rpmGround > eng.maxRpm * 0.985)) {
+        this._startShift(this.gear + 1); return;
+      }
     }
     if (this.gear > 1) {
-      const downRpm = eng.idleRpm + span * (0.22 + 0.38 * thr);
       const rpmLower = rpmGround * this._gearRatio(this.gear - 1) / this._gearRatio(this.gear);
       if (rpmGround < downRpm && rpmLower < upRpm * 0.9) this._startShift(this.gear - 1);
     }
@@ -911,7 +974,7 @@ export class Vehicle {
 
   /**
    * Obstacles via world.collide: 3 circles along the body, swept from the previous CoM position (p0) to the new one
-   * in steps of <= SWEEP_STEP (330 km/h = 0.76 m per 120 Hz step → 3 sub-tests), so thin walls and car corners
+   * in steps of <= SWEEP_STEP (450 km/h = 1.04 m per 120 Hz step → 4 sub-tests), so thin walls and car corners
    * cannot be skipped. At the first touching sub-position the car is placed there, the contacts are resolved and the
    * rest of the step's motion is replayed with the post-impact velocity (a wall scrape keeps sliding along the wall).
    */
@@ -1105,13 +1168,13 @@ export class Vehicle {
     }
     // Clamp absurd values (explosion guard).
     const sp = v.length();
-    if (sp > 120) v.multiplyScalar(120 / sp);
+    if (sp > 170) v.multiplyScalar(170 / sp); // ~610 km/h (cars top out at ~450)
     const w = av.length();
     if (w > 25) av.multiplyScalar(25 / w);
     for (let i = 0; i < 4; i++) {
       const wh = this.wheels[i];
       if (!Number.isFinite(wh.angularVelocity)) wh.angularVelocity = 0;
-      else wh.angularVelocity = clamp(wh.angularVelocity, -500, 500);
+      else wh.angularVelocity = clamp(wh.angularVelocity, -900, 900);
     }
     // Never end up below the terrain at the CoM.
     this._sample(p.x, p.z, p.y);

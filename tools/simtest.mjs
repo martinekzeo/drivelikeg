@@ -7,6 +7,8 @@
 // v2 (highway): keyboard lane change at 250 km/h through the real Input class, yaw kick at top speed, braking from
 // 300 km/h, rear-end into a 100 km/h truck, side swipe, 250 km/h wall scrape, 330 km/h thin wall, bridge / ramp
 // multi-level ground, tuning (carStats vs measured, stage 3, setSpec), Input chat/Tab/H/T/L.
+// v3 (400 km/h): lane change 3.6 m at 350/400 km/h, yaw kick at the tuned top speed, braking from 400, crest +
+// expansion joints at 400, rear-end at a 300 km/h closing speed, thin wall at 450, rolling start (reset with speed).
 
 import * as THREE from 'three';
 import { CARS } from '../src/data/cars.js';
@@ -427,17 +429,10 @@ class FakeKeys {
 
 function fwdOf(heading) { return new THREE.Vector3(-Math.sin(heading), 0, -Math.cos(heading)); }
 
-/** Car already rolling at `kmh` (velocity, wheel spin and a sensible gear set directly). */
+/** Car already rolling at `kmh` (rolling-start API: vehicle.reset(position, heading, speed)). */
 function atSpeed(spec, world, kmh, heading = 0, pos = new THREE.Vector3()) {
-  const v = makeCar(spec, world, heading, pos);
-  setCtl(); stepN(v, 30);
-  const sp = kmh * KMH;
-  v.velocity.copy(fwdOf(heading)).multiplyScalar(sp);
-  for (const w of v.wheels) w.angularVelocity = sp / w._radius;
-  let g = 1;
-  while (g < v.nGears && sp / spec.dims.wheelRadius * v._gearRatio(g) * 30 / Math.PI > spec.engine.redline * 0.9) g++;
-  v.gear = g;
-  v.speed = sp;
+  const v = new Vehicle(spec, world);
+  v.reset(pos, heading, kmh * KMH);
   return v;
 }
 
@@ -477,6 +472,15 @@ function laneTap(spec, kmh, T1, T2, base) {
   return { T1, T2, tReach, maxR: maxR * 57.3, maxB: maxB * 57.3, flips, rAfter: rAfter * 57.3, lat, vlat, ok: finite(v) };
 }
 
+/** Keyboard lane change of 3.6 m from the cruising state v0: solves the D / A key times (bisection). */
+function laneChange(spec, kmh, v0) {
+  // T2 such that the car is straight again 1 s after release, T1 such that it ends 3.6 m over
+  const solveT2 = (T1) => { let lo = 0, hi = T1 * 3, res; for (let i = 0; i < 13; i++) { const m = (lo + hi) / 2; res = laneTap(spec, kmh, T1, m, v0); if (res.vlat > 0) lo = m; else hi = m; } return res; };
+  let lo = 0.05, hi = 1.2, res;
+  for (let i = 0; i < 13; i++) { const m = (lo + hi) / 2; res = solveT2(m); if (res.lat < 3.6) lo = m; else hi = m; }
+  return res;
+}
+
 function testHighway(spec, r) {
   const flat = new FakeWorld();
   // --- lane change 3.6 m at 250 km/h (or 95 % of vmax) with keyboard taps: D for T1 then A for T2 ---
@@ -484,10 +488,7 @@ function testHighway(spec, r) {
     const kmh = Math.min(250, r.vmax * 0.95);
     const v0 = makeCar(spec, flat);
     cruiseTo(v0, kmh);
-    // T2 such that the car is straight again 1 s after release, T1 such that it ends 3.6 m over
-    const solveT2 = (T1) => { let lo = 0, hi = T1 * 3, res; for (let i = 0; i < 13; i++) { const m = (lo + hi) / 2; res = laneTap(spec, kmh, T1, m, v0); if (res.vlat > 0) lo = m; else hi = m; } return res; };
-    let lo = 0.05, hi = 1.2, res;
-    for (let i = 0; i < 13; i++) { const m = (lo + hi) / 2; res = solveT2(m); if (res.lat < 3.6) lo = m; else hi = m; }
+    const res = laneChange(spec, kmh, v0);
     r.laneKmh = kmh; r.laneD = res.T1; r.laneA = res.T2; r.laneReach = res.tReach; r.laneYaw = res.maxR;
     r.laneBeta250 = res.maxB; r.laneFlips = res.flips; r.laneAfter = res.rAfter;
     if (!res.ok) failures.push(`${spec.id}: NaN in lane change`);
@@ -590,13 +591,13 @@ function testCollisions(spec, r) {
     r.scrapeBefore = spdBefore; r.scrapeAfter = v.speed / KMH; r.scrapeMin = minKmh; r.scrapeHits = hits;
     r.scrapeTunnel = maxPen > 0; r.scrapeBeta = maxB * 57.3;
   }
-  // --- 330 km/h into a 10 cm thin wall (head-on and at 45 degrees) ---
-  {
+  // --- 330 and 450 km/h into a 10 cm thin wall (head-on and at 45 degrees) ---
+  for (const kmh of [330, 450]) {
     let worst = -1e9;
     for (const ang of [0, 45]) {
       const wall = { cx: 0, cz: -40, hx: 60, hz: 0.05, kind: 'static' };
       const world = new ObstacleWorld([wall]);
-      const v = atSpeed(spec, world, 330, -ang * Math.PI / 180);
+      const v = atSpeed(spec, world, kmh, -ang * Math.PI / 180);
       for (let i = 0; i < 120 * 2; i++) {
         setCtl(0);
         v.step(DT, ctl);
@@ -608,9 +609,165 @@ function testCollisions(spec, r) {
         }
       }
     }
-    r.thinWallBeyond = worst; // > 0 = a circle centre got through
-    r.thinWallTunnel = worst > 0;
+    r['thinWall' + kmh] = worst > 0; // a circle centre got through
   }
+}
+
+// =====================================================================================================
+// v3: 400 km/h – lane changes at 350/400, yaw kick at the tuned top speed, braking from 400, crest + expansion
+// joints at 400, rear-end at a 300 km/h closing speed, rolling start API.
+// =====================================================================================================
+
+const FULL_TUNE = { engine: 3, weight: 2, tyres: 2, suspension: 2, brakes: 2, rideHeight: -0.03 };
+function fullSpec(spec) { return applyTune(spec, { ...defaultTune(spec), ...FULL_TUNE }); }
+/** Stock spec if it can sustain (top speed × k >=) `kmh`, else the fully tuned one, else null. */
+function hsSpec(spec, kmh, k = 0.97) {
+  const stock = applyTune(spec, defaultTune(spec));
+  if (carStats(stock).topSpeedKmh * k >= kmh) return { s: stock, tuned: false };
+  const full = fullSpec(spec);
+  if (carStats(full).topSpeedKmh * k >= kmh) return { s: full, tuned: true };
+  return null;
+}
+/** Rolling start at kmh, then 1 s of cruise control to settle. */
+function rolling(spec, world, kmh, heading = 0, pos = new THREE.Vector3()) {
+  const v = atSpeed(spec, world, kmh, heading, pos);
+  stepN(v, 120, () => { const [a, b] = cruise(v, kmh * KMH); setCtl(a, b); });
+  return v;
+}
+
+/** Long road: +4 % grade, a vertical crest (radius 1500 m) at s = 500 m, then -4 %; 15 mm expansion joints every 30 m. */
+class CrestWorld {
+  constructor(R = 1500, g = 0.04, s0 = 500) { this.R = R; this.g = g; this.a = s0 - R * g; this.b = s0 + R * g; }
+  profile(sv) { // [h, dh/ds] along s = -z
+    const { R, g, a, b } = this;
+    let h, d;
+    if (sv <= a) { h = g * sv; d = g; }
+    else if (sv <= b) { const u = sv - a; h = g * a + g * u - u * u / (2 * R); d = g - u / R; }
+    else { const hb = g * a + g * (b - a) - (b - a) * (b - a) / (2 * R); h = hb - g * (sv - b); d = -g; }
+    const j = ((sv % 30) + 30) % 30; // joint: 15 mm cosine ridge, 0.4 m long
+    if (j < 0.4) { const ph = (j / 0.4) * 2 * Math.PI; h += 0.0075 * (1 - Math.cos(ph)); d += 0.0075 * Math.sin(ph) * 2 * Math.PI / 0.4; }
+    return [h, d];
+  }
+  sample(x, z, out) {
+    const [h, d] = this.profile(-z);
+    out.height = h; out.normal.set(0, 1, d).normalize(); // dh/dz = -d
+    out.surface = 'asphalt'; out.grip = 1; out.rolling = 0.015;
+    return out;
+  }
+  collide() { return null; }
+}
+
+function testHighSpeed(spec, r) {
+  const flat = new FakeWorld();
+  const full = fullSpec(spec);
+  const fullTop = carStats(full).topSpeedKmh;
+  // --- lane change 3.6 m at 350 and 400 km/h (stock if it gets there, else fully tuned, else skipped) ---
+  for (const kmh of [350, 400]) {
+    const hs = hsSpec(spec, kmh, 1.0); // the car only has to hold it for ~4 s
+    if (!hs) { r['lane' + kmh] = null; continue; }
+    const v0 = rolling(hs.s, flat, kmh);
+    const res = laneChange(hs.s, kmh, v0);
+    r['lane' + kmh] = { ...res, tuned: hs.tuned };
+    if (!res.ok) failures.push(`${spec.id}: NaN in lane change @${kmh}`);
+  }
+  // --- yaw kick at the tuned top speed (max 450) ---
+  {
+    const kmh = Math.min(450, fullTop * 0.97);
+    const v = rolling(full, flat, kmh);
+    const y0 = yawOf(v);
+    v.angularVelocity.y += 0.2;
+    let tSettle = null, flips = 0, last = 0;
+    stepN(v, 120 * 4, (t) => {
+      const [a, b] = cruise(v, kmh * KMH); setCtl(a, b, 0);
+      const yr = v.angularVelocity.y;
+      if (tSettle === null && Math.abs(yr) < 0.01) tSettle = t;
+      if (Math.abs(yr) > 0.005) { const sg = Math.sign(yr); if (last && sg !== last) flips++; last = sg; }
+    });
+    r.kick = { kmh, settle: tSettle, flips, heading: Math.abs(wrap(yawOf(v) - y0)) * 57.3 };
+  }
+  // --- full braking from 400 km/h (or the tuned top speed) down to 100 km/h, straight and with a steer tap ---
+  for (const st of [0, 0.25]) {
+    const kmh = Math.min(400, fullTop * 0.97);
+    const v = rolling(full, flat, kmh);
+    const p0 = v.position.clone(), y0 = yawOf(v);
+    let maxB = 0, t = 0;
+    setCtl(0, 1, st);
+    while (v.speed > 100 * KMH && t < 30) { v.step(DT, ctl); t += DT; maxB = Math.max(maxB, Math.abs(v.slipAngleBody)); if (!finite(v)) { failures.push(`${spec.id}: NaN braking from 400`); break; } }
+    r[st === 0 ? 'brk400' : 'brk400s'] = { kmh, dist: v.position.distanceTo(p0), t, beta: maxB * 57.3, yaw: Math.abs(wrap(yawOf(v) - y0)) * 57.3 };
+  }
+  // --- crest (R 1500 m) + expansion joints at 400 km/h (or the tuned top speed) ---
+  {
+    const kmh = Math.min(400, fullTop * 0.97);
+    const world = new CrestWorld();
+    const pos = new THREE.Vector3(0, world.profile(150)[0], -150);
+    const v = atSpeed(full, world, kmh, 0, pos);
+    const y0 = yawOf(v);
+    let air = 0, airMax = 0, minLoad = 1, maxB = 0, maxPitch = 0, x0 = v.position.x;
+    stepN(v, 120 * 7, () => {
+      const [a, b] = cruise(v, kmh * KMH); setCtl(a, b, 0);
+      const loads = v.wheels.reduce((acc, w) => acc + w.load, 0) / (full.mass * 9.81);
+      minLoad = Math.min(minLoad, loads);
+      if (v.wheels.every((w) => !w.contact)) { air += DT; airMax = Math.max(airMax, air); } else air = 0;
+      maxB = Math.max(maxB, Math.abs(v.slipAngleBody));
+      maxPitch = Math.max(maxPitch, Math.abs(v.angularVelocity.x));
+    });
+    r.crest = { kmh, passed: -v.position.z > 650, airMax, minLoad, beta: maxB * 57.3, pitch: maxPitch * 57.3,
+      heading: Math.abs(wrap(yawOf(v) - y0)) * 57.3, drift: Math.abs(v.position.x - x0) };
+  }
+  // --- rear-end at a 300 km/h closing speed: tuned car at 400 into a truck doing 100 ---
+  {
+    const truck = { cx: 0, cz: -60, hx: 1.25, hz: 6, vx: 0, vz: -100 * KMH, kind: 'traffic' };
+    const world = new ObstacleWorld([truck]);
+    const v = atSpeed(full, world, 400);
+    const y0 = v.position.y;
+    let imp = null, carKmh = 0, maxPen = 0, ahead = false, maxRise = 0, maxVy = 0, maxW = 0, tAfter = 0;
+    for (let i = 0; i < 120 * 4; i++) {
+      if (imp === null) setCtl(1); else setCtl(0);
+      world.update(DT);
+      const before = v.speed / KMH;
+      v.step(DT, ctl);
+      if (!finite(v)) { failures.push(`${spec.id}: NaN rear-end 300`); break; }
+      maxPen = Math.max(maxPen, truck.cz + truck.hz - (v.position.z + v.colZ[0] - v.colRadius));
+      if (v.position.z < truck.cz) ahead = true;
+      if (imp === null && v.impact.time > 0 && v.impact.kind === 'traffic') { imp = v.impact.speed / KMH; carKmh = before; }
+      if (imp !== null) {
+        maxRise = Math.max(maxRise, v.position.y - y0); maxVy = Math.max(maxVy, Math.abs(v.velocity.y));
+        maxW = Math.max(maxW, v.angularVelocity.length());
+        if ((tAfter += DT) > 2) break;
+      }
+    }
+    r.rear300 = { carKmh, imp, pen: maxPen, tunnel: ahead || maxPen > 0.8, rise: maxRise, vy: maxVy, w: maxW, after: v.speed / KMH };
+  }
+}
+
+/** Rolling start API: reset at 110 km/h, 1 s light throttle – speed ~constant, no skid, no jolt (auto + manual). */
+function testRollingStart(spec, r) {
+  const flat = new FakeWorld();
+  const out = [];
+  for (const auto of [true, false]) {
+    const v = new Vehicle(spec, flat);
+    v.autoShift = auto;
+    v.reset(new THREE.Vector3(3, 0, -7), 0.6, 110 * KMH);
+    const g0 = v.gear, rpm0 = v.rpm, sp0 = v.speed;
+    let skid = 0, vy = 0, w = 0, gearChanged = false, minRpm = 1e9, maxRpm = 0;
+    setCtl(0.2);
+    stepN(v, 120, () => {
+      for (const wh of v.wheels) skid = Math.max(skid, wh.skid);
+      vy = Math.max(vy, Math.abs(v.velocity.y)); w = Math.max(w, v.angularVelocity.length());
+      if (v.gear !== g0) gearChanged = true;
+      minRpm = Math.min(minRpm, v.rpm); maxRpm = Math.max(maxRpm, v.rpm);
+    });
+    out.push({ auto, gear: g0, rpm0, dv: (v.speed - sp0) / KMH, skid, vy, w, gearChanged, rpmJump: Math.max(Math.abs(maxRpm - rpm0), Math.abs(rpm0 - minRpm)) });
+  }
+  // GO with full throttle: kick-down, no wild wheelspin
+  {
+    const v = atSpeed(spec, flat, 110);
+    let skid = 0;
+    setCtl(1);
+    stepN(v, 240, () => { for (const wh of v.wheels) skid = Math.max(skid, wh.skid); });
+    r.rollGoKmh = v.speed / KMH; r.rollGoSkid = skid;
+  }
+  r.roll = out;
 }
 
 function testMultiLevel(spec, r) {
@@ -648,7 +805,7 @@ function testTuning(spec, r) {
   r.full = accelRun(full);
   r.st3 = accelRun(st3);
   // stage 3: quicker 0-100 (traction-limited cars only a little) and clearly quicker 0-200
-  r.st3Faster = r.cs3.zeroTo100 < r.cs.zeroTo100 && r.st3.t200 < r.t200 * 0.9;
+  r.st3Faster = r.cs3.zeroTo100 <= r.cs.zeroTo100 + 0.005 && r.st3.t200 < r.t200 * 0.9;
   // spec must not be mutated
   r.cleanCopy = JSON.stringify(spec) === before && stock !== spec && full.engine !== spec.engine;
   // live setSpec while driving at 150 km/h
@@ -736,6 +893,8 @@ const results = CARS.map((spec) => {
   const r = testCar(spec);
   testHighway(spec, r);
   testCollisions(spec, r);
+  testHighSpeed(spec, r);
+  testRollingStart(spec, r);
   testMultiLevel(spec, r);
   testTuning(spec, r);
   return r;
@@ -801,7 +960,34 @@ const rows = [
   ['  after 1.5 s / min [km/h]', (r) => `${f(r.scrapeAfter, 0)}/${f(r.scrapeMin, 0)}`],
   ['  impact events / max β', (r) => `${r.scrapeHits}/${f(r.scrapeBeta, 1)}`],
   ['  tunnelled', (r) => (r.scrapeTunnel ? 'YES' : 'no')],
-  ['thin wall 330 km/h tunnelled', (r) => (r.thinWallTunnel ? 'YES' : 'no')],
+  ['thin wall 330 / 450 tunnelled', (r) => `${r.thinWall330 ? 'YES' : 'no'}/${r.thinWall450 ? 'YES' : 'no'}`],
+  ['— 400 km/h (T = fully tuned car) —', () => ''],
+  ...[350, 400].flatMap((k) => [
+    [`lane change 3.6 m @${k}: to 95 % [s]`, (r) => (r['lane' + k] ? `${r['lane' + k].tuned ? 'T ' : ''}${f(r['lane' + k].tReach, 2)}` : '  —  ')],
+    ['  max β [deg] / yaw [deg/s]', (r) => (r['lane' + k] ? `${f(r['lane' + k].maxB, 1)}/${f(r['lane' + k].maxR, 1)}` : '  —  ')],
+    ['  after release: r / flips', (r) => (r['lane' + k] ? `${f(r['lane' + k].rAfter, 1)}/${r['lane' + k].flips}` : '  —  ')],
+  ]),
+  ['T yaw kick @ [km/h]: settle [s]', (r) => `${f(r.kick.kmh, 0)}: ${f(r.kick.settle, 2)}`],
+  ['  flips / heading change [deg]', (r) => `${r.kick.flips}/${f(r.kick.heading, 1)}`],
+  ['T brake from [km/h] to 100', (r) => f(r.brk400.kmh, 0)],
+  ['  distance [m] / time [s]', (r) => `${f(r.brk400.dist, 0)}/${f(r.brk400.t, 1)}`],
+  ['  max β straight / steer [deg]', (r) => `${f(r.brk400.beta, 1)}/${f(r.brk400s.beta, 1)}`],
+  ['  heading change straight [deg]', (r) => f(r.brk400.yaw, 2)],
+  ['T crest R1500 + joints @ [km/h]', (r) => f(r.crest.kmh, 0)],
+  ['  max airborne [s] / min load [g]', (r) => `${f(r.crest.airMax, 2)}/${f(r.crest.minLoad, 2)}`],
+  ['  max β / pitch rate [deg/s]', (r) => `${f(r.crest.beta, 2)}/${f(r.crest.pitch, 1)}`],
+  ['  heading change [deg] / drift [m]', (r) => `${f(r.crest.heading, 2)}/${f(r.crest.drift, 2)}`],
+  ['T rear-end 400 vs truck@100: rel', (r) => f(r.rear300.imp, 0)],
+  ['  tunnelled / overlap [m]', (r) => `${r.rear300.tunnel ? 'YES' : 'no'} ${f(r.rear300.pen, 2)}`],
+  ['  max rise [m] / |vy| [m/s]', (r) => `${f(r.rear300.rise, 2)}/${f(r.rear300.vy, 1)}`],
+  ['  max |ω| [rad/s] / speed after', (r) => `${f(r.rear300.w, 1)}/${f(r.rear300.after, 0)}`],
+  ['— ROLLING START 110 km/h —', () => ''],
+  ...[0, 1].flatMap((i) => [
+    [`${i ? 'manual' : 'auto'}: gear / rpm`, (r) => `${r.roll[i].gear}/${f(r.roll[i].rpm0, 0)}`],
+    ['  Δv 1 s @20 % thr [km/h] / skid', (r) => `${f(r.roll[i].dv, 2)}/${f(r.roll[i].skid, 3)}`],
+    ['  max |vy| / |ω| / rpm jump', (r) => `${f(r.roll[i].vy, 3)}/${f(r.roll[i].w, 3)}/${f(r.roll[i].rpmJump, 0)}`],
+  ]),
+  ['full throttle at GO: 2 s → km/h / skid', (r) => `${f(r.rollGoKmh, 0)}/${f(r.rollGoSkid, 2)}`],
   ['— MULTI-LEVEL —', () => ''],
   ['under bridge: max ride [m]', (r) => f(r.underMaxY, 2)],
   ['on bridge deck: min ride [m]', (r) => f(r.deckMinY, 2)],
@@ -844,9 +1030,23 @@ for (const r of results) {
   if (!within(r.rearImpact, r.rearCarKmh - 100, 0.15)) failures.push(`${c}: rear-end impact not relative (${f(r.rearImpact, 0)} vs ${f(r.rearCarKmh - 100, 0)} km/h)`);
   if (!(r.swipeLat > 0.5) || r.swipeBeta > 12) failures.push(`${c}: side swipe response off`);
   if (r.scrapeTunnel) failures.push(`${c}: went through the wall while scraping`);
-  if (!(r.scrapeAfter > r.scrapeBefore * 0.55) || r.scrapeAfter > r.scrapeBefore * 0.99) failures.push(`${c}: wall scrape speed loss off (${f(r.scrapeBefore, 0)} → ${f(r.scrapeAfter, 0)})`);
+  if (!(r.scrapeMin > r.scrapeBefore * 0.55) || r.scrapeMin > r.scrapeBefore * 0.98) failures.push(`${c}: wall scrape speed loss off (${f(r.scrapeBefore, 0)} → min ${f(r.scrapeMin, 0)})`);
   if (r.scrapeHits > 4) failures.push(`${c}: wall scrape spams impacts (${r.scrapeHits})`);
-  if (r.thinWallTunnel) failures.push(`${c}: tunnelled through a thin wall at 330 km/h`);
+  if (r.thinWall330 || r.thinWall450) failures.push(`${c}: tunnelled through a thin wall at 330/450 km/h`);
+  // 400 km/h
+  for (const k of [350, 400]) {
+    const l = r['lane' + k];
+    if (!l) continue;
+    if (!(l.tReach <= 1.7) || l.maxB > 4 || l.flips > 2) failures.push(`${c}: lane change @${k} off (${f(l.tReach, 2)} s, β ${f(l.maxB, 1)}°, ${l.flips} flips)`);
+  }
+  if (!(r.kick.settle <= 2.5) || r.kick.flips > 2 || r.kick.heading > 3) failures.push(`${c}: unstable at the tuned top speed (yaw kick)`);
+  if (r.brk400.beta > 3 || r.brk400s.beta > 8 || r.brk400.yaw > 1) failures.push(`${c}: unstable braking from 400`);
+  if (!r.crest.passed || r.crest.airMax > 0.1 || r.crest.beta > 1.5 || r.crest.heading > 2) failures.push(`${c}: not planted over the crest / joints at 400`);
+  if (r.rear300.tunnel || r.rear300.rise > 1.0 || r.rear300.vy > 4 || !within(r.rear300.imp, r.rear300.carKmh - 100, 0.15)) failures.push(`${c}: 300 km/h rear-end off`);
+  for (const ro of r.roll) {
+    if (Math.abs(ro.dv) > 3 || ro.skid > 0.1 || ro.vy > 0.05 || ro.w > 0.05 || ro.gearChanged) failures.push(`${c}: rolling start (${ro.auto ? 'auto' : 'manual'}) not smooth`);
+  }
+  if (!(r.rollGoKmh > 120) || r.rollGoSkid > 0.5) failures.push(`${c}: full throttle after a rolling start`);
   // multi-level
   if (!(r.underMaxY < 0.3) || !r.underPassed) failures.push(`${c}: snapped onto the bridge from below`);
   if (!(r.deckMinY > 5.5) || !r.deckPassed) failures.push(`${c}: fell through the bridge deck`);

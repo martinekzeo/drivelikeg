@@ -83,6 +83,37 @@ function swish(f0, f1, dur, gain, q = 1.2, delay = 0) {
   s.stop(t + dur + 0.05);
 }
 
+/**
+ * Race countdown beep (shared by EngineAudio.countdownBeep and the uiSounds fallback).
+ * 3 · 2 · 1 → short soft G5 "pip" (sine + a little octave and triangle body, 0.2 s);
+ * final (GO) → brighter, longer C6 with a sub-octave body and a gentle 0.8 s ring-out (a fourth up = "resolves").
+ * Pure sines/triangles through a lowpass – no harsh partials.
+ */
+export function countdownTone(ac, dest, final = false, when = 0, level = 1) {
+  const t = Math.max(when || 0, ac.currentTime) + 0.004;
+  const f = final ? 1046.5 : 784;
+  const dur = final ? 0.85 : 0.2;
+  const out = ac.createGain(); out.gain.value = level;
+  const lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = final ? 5200 : 4200; lp.Q.value = 0.5;
+  lp.connect(out); out.connect(dest);
+  const parts = final
+    ? [['sine', 1, 0.34], ['sine', 2, 0.07], ['sine', 0.5, 0.16], ['triangle', 1, 0.08], ['sine', 1.5, 0.035]]
+    : [['sine', 1, 0.3], ['sine', 2, 0.045], ['triangle', 1, 0.07]];
+  const nodes = [];
+  for (const [type, mul, a] of parts) {
+    const o = ac.createOscillator(); o.type = type;
+    if (final) { o.frequency.setValueAtTime(f * mul * 0.985, t); o.frequency.exponentialRampToValueAtTime(f * mul, t + 0.03); } else o.frequency.value = f * mul;
+    const g = ac.createGain();
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(a, t + 0.006);
+    if (final) { g.gain.setValueAtTime(a, t + 0.09); g.gain.setTargetAtTime(0, t + 0.09, (dur - 0.09) / 5); } else g.gain.setTargetAtTime(0, t + 0.012, dur / 5.5);
+    o.connect(g); g.connect(lp);
+    o.start(t); o.stop(t + dur + 0.05);
+    nodes.push(o, g);
+  }
+  nodes[0].onended = () => { for (const n of nodes) n.disconnect(); lp.disconnect(); out.disconnect(); };
+}
+
 export const uiSounds = {
   /** Call from any user gesture to make sure the context exists. */
   unlock() { ensure(); },
@@ -118,6 +149,11 @@ export const uiSounds = {
   back() {
     if (!ready()) return;
     blip('triangle', 1000, 600, 0.08, 0.09);
+  },
+  /** Race countdown beep (fallback when the in-game audio is muted/suspended). final = GO. */
+  countdown(final = false) {
+    if (!ensure() || !ready()) return;
+    countdownTone(ctx, out, !!final);
   },
   /** Big "go" whoosh for the start button. */
   start() {

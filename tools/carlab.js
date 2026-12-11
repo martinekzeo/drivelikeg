@@ -16,6 +16,11 @@
 //   view=rims          all rim styles side by side (rimColor applies)
 //   interior=1         build + show the cockpit interior in any view (greenhouse hidden)
 //   look=<rad>         cockpit yaw (π = look back);  two=1 (drive view: two cars share one TireFx)
+//   pitch=<rad> fov=<deg>  cockpit camera (default = game rig: -0.1 rad, 80°)
+//   sweep=<rad>        animate the road-wheel steer: sweep·sin(1.3 t) (hand-over-hand test); kmh=<n> speed, rpm=<n>
+//   wobble=1           sway the car sideways (hanging ornament pendulum test)
+//   mirrors=1          render the real mirror views (carView.applyMirrorCamera → RT → mirror .map) with
+//                      markers behind the car: RED box on the car's LEFT, BLUE box on the RIGHT, yellow far behind
 //   debug: sun=x,y,z (sun position), noshadow=1, roofbox=1 (shadow caster above), gh=1 (keep greenhouse drawn)
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
@@ -230,16 +235,23 @@ setCam();
 
 const _eye = new THREE.Vector3();
 const _look = new THREE.Vector3();
+// same as the game's CameraRig cockpit: eye + (0, -0.04, -0.06), pitched 0.1 rad down, fov 76 + speed
+const _qPitch = new THREE.Quaternion();
+const _qYaw = new THREE.Quaternion();
 function cockpitCam() {
   const e = entries[0];
   e.cv.object3D.updateMatrixWorld();
   _eye.copy(e.cv.cockpitEye);
+  _eye.y -= 0.04; _eye.z -= 0.06;
   e.cv.object3D.localToWorld(_eye);
   camera.position.copy(_eye);
   const yaw = parseFloat(P.get('look') || '0');
-  _look.set(Math.sin(-yaw) * 10, -1.1, -Math.cos(yaw) * 10).add(e.cv.cockpitEye);
-  e.cv.object3D.localToWorld(_look);
-  camera.lookAt(_look);
+  const pitch = parseFloat(P.get('pitch') || '-0.1');
+  _qYaw.setFromAxisAngle(UP, yaw);
+  _qPitch.setFromAxisAngle(new THREE.Vector3(1, 0, 0), pitch);
+  camera.quaternion.copy(e.cv.object3D.quaternion).multiply(_qYaw).multiply(_qPitch);
+  const fov = parseFloat(P.get('fov') || '80');
+  if (camera.fov !== fov) { camera.fov = fov; camera.updateProjectionMatrix(); }
 }
 
 // ---------------------------------------------------------------- simulation
@@ -275,16 +287,19 @@ function step(dt) {
       v.steerAngle = -0.25;
       updateContacts(v);
     } else {
-      const steer = steerParam ?? (view === 'cockpit' ? 0 : 0.35);
+      const sweep = parseFloat(P.get('sweep') || '0');
+      const steer = sweep ? sweep * Math.sin(t * 1.3) : steerParam ?? (view === 'cockpit' ? 0 : 0.35);
       v.wheels.forEach((w, i) => {
         w.spinAngle = t * 1.2;
         w.steer = i < 2 ? steer : 0;
         w.offset = 0;
       });
       v.steerAngle = steer;
-      v.rpm = 3200; v.speed = 22;
+      v.rpm = parseFloat(P.get('rpm') || '3200'); v.speed = parseFloat(P.get('kmh') || '79') / 3.6;
+      if (P.has('gear')) v.gear = +P.get('gear');
       v.brake = (Math.floor(t * 0.5) % 2) ? 1 : 0;
-      v.gear = P.get('reverse') === '1' ? -1 : 1;
+      if (!P.has('gear')) v.gear = P.get('reverse') === '1' ? -1 : 3;
+      if (P.get('wobble') === '1') v.position.x = e.x + Math.sin(t * 2.2) * 1.2; // ornament pendulum test (lateral g)
       if (P.get('brake') === '1') v.brake = 1;
       updateContacts(v);
     }
@@ -307,7 +322,33 @@ function render(dt) {
     }
   }
   if (view === 'cockpit') cockpitCam();
+  if (mirrorTest) renderMirrors();
   renderer.render(scene, camera);
+}
+
+// ---------------------------------------------------------------- real mirror test
+const mirrorTest = P.get('mirrors') === '1';
+const mirrorRTs = {};
+const mirrorCam = new THREE.PerspectiveCamera();
+if (mirrorTest) {
+  const e = entries[0], c = e.v.position;
+  for (const [x, z, col, s] of [[-3.2, 9, 0xd02020, 1.6], [3.2, 9, 0x2050e0, 1.6], [0, 30, 0xf0c020, 3]]) {
+    const b = new THREE.Mesh(new THREE.BoxGeometry(s, s, s), new THREE.MeshStandardMaterial({ color: col }));
+    b.position.set(c.x + x, s / 2, c.z + z); // car faces -Z → +Z is behind it, -X its left
+    scene.add(b);
+  }
+}
+function renderMirrors() {
+  const cv = entries[0].cv;
+  for (const k of ['rear', 'left', 'right']) {
+    const m = cv.mirrors[k];
+    if (!m) continue;
+    if (!mirrorRTs[k]) { mirrorRTs[k] = new THREE.WebGLRenderTarget(256, 128); m.material.map = mirrorRTs[k].texture; }
+    cv.applyMirrorCamera(k, mirrorCam);
+    renderer.setRenderTarget(mirrorRTs[k]);
+    renderer.render(scene, mirrorCam);
+  }
+  renderer.setRenderTarget(null);
 }
 
 const DT = 1 / 60;

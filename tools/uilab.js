@@ -1,7 +1,12 @@
 // UI lab: renders the game UI over a fake low-poly background with fake data that follows CONTRACTS.md.
-//   ?view=main|maps|online|garage|garage-perf|pause|settings|controls|hud|hud-chat|players   (default main)
-//   ?shot=1 hides the lab toolbar (screenshots)   ?bg=day|night   ?net=online|offline|connecting|error
+//   ?view=main|maps|online|garage|garage-perf|pause|settings|controls|hud|hud-chat|players
+//         |countdown|loading|wipe   (default main)
+//   ?shot=1 hides the lab toolbar (screenshots)   ?bg=day|night|cockpit   ?net=online|offline|connecting|error
 //   ?car=<id>   ?noname=1 (empty nickname)   ?err=1 (nickname error state on main)
+//   ?speed=<km/h> fixed HUD speed (≥300 → HUD shake)   ?shift=1 rpm at the limiter   ?mm=0 minimap hidden
+//   countdown: ?n=3|2|1|0 (0 = JEĎ!) ?t=0..1 frozen at that point of the step (no ?n → runs live, loops)
+//   wipe: ?t=0..1 frozen point of the cover animation   loading: ?map=city|coast
+//   Clicking a map runs the real flow: wipe → loading screen → HUD → countdown (as main.js should).
 // The real tuning/looks/maps modules are NOT imported here – fake versions keep the lab independent.
 import { UI } from '../src/ui/ui.js';
 import { CARS } from '../src/data/cars.js';
@@ -115,6 +120,22 @@ function showroom(paint) {
     ${carSvg(paint)}
   </svg>`;
 }
+function cockpit(night) {
+  // rough first-person dashboard + octagon wheel to check that the HUD stays clear of it
+  const dash = night ? '#1a1b2e' : '#34364f', dash2 = night ? '#121322' : '#2a2b40', pillar = night ? '#202238' : '#d9d6cf';
+  let w = '';
+  for (let i = 0; i < 8; i++) { const a = Math.PI / 8 + (i / 8) * Math.PI * 2; w += `${720 + Math.cos(a) * 250},${900 + Math.sin(a) * 250} `; }
+  let wi = '';
+  for (let i = 0; i < 8; i++) { const a = Math.PI / 8 + (i / 8) * Math.PI * 2; wi += `${720 + Math.cos(a) * 205},${900 + Math.sin(a) * 205} `; }
+  return `<polygon points="0,0 1440,0 1440,46 0,46" fill="${pillar}"/>
+    <polygon points="0,0 120,0 40,600 0,640" fill="${pillar}"/><polygon points="1440,0 1300,0 1390,560 1440,600" fill="${pillar}"/>
+    <polygon points="250,70 520,70 540,150 270,150" fill="#2a2c44"/><polygon points="262,80 510,80 526,140 280,140" fill="#7fa0c8"/>
+    <polygon points="0,640 330,560 1100,560 1440,600 1440,900 0,900" fill="${dash}"/>
+    <polygon points="0,700 1440,660 1440,900 0,900" fill="${dash2}"/>
+    <polygon points="560,640 880,640 900,760 540,760" fill="#121320"/>
+    <polygon points="${w}" fill="#1d1e2c"/><polygon points="${wi}" fill="${dash2}"/>
+    <polygon points="700,700 740,700 760,900 680,900" fill="#1d1e2c"/>`;
+}
 function road(night) {
   const sky1 = night ? '#14163a' : '#8fd3ff', sky2 = night ? '#2c2560' : '#d8f1ff';
   const hill = night ? '#1c1f45' : '#5fae7a', hill2 = night ? '#171a3a' : '#4b9666';
@@ -131,7 +152,8 @@ function road(night) {
     s += `<polygon points="${688 - k0 * 380},${y0} ${690 - k0 * 370},${y0} ${690 - k1 * 370},${y1} ${688 - k1 * 380},${y1}" fill="#ffc93c"/>`;
     s += `<polygon points="${752 + k0 * 380},${y0} ${754 + k0 * 390},${y0} ${754 + k1 * 390},${y1} ${752 + k1 * 380},${y1}" fill="#fff6e6"/>`;
   }
-  s += `<g transform="translate(720 690) scale(.55)">${carSvg('#ff5c7a').replace('translate(870 560)', 'translate(0 0)')}</g></svg>`;
+  if (P.get('bg') === 'cockpit') s += cockpit(night) + '</svg>';
+  else s += `<g transform="translate(720 690) scale(.55)">${carSvg('#ff5c7a').replace('translate(870 560)', 'translate(0 0)')}</g></svg>`;
   bg.innerHTML = s;
 }
 
@@ -151,20 +173,30 @@ tunes.vanta = { ...tunes.vanta, paint: '#c1121f' };
 ui.setTunes(tunes);
 
 let mode = 'menu';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 ui.onPreview = (p) => { log('preview', p); if (mode !== 'hud') showroom(p.tune.paint); };
 ui.onSaveTune = (id, t) => { log('saveTune', id, t); tunes[id] = t; };
-ui.onPlay = (cfg) => {
+ui.onCountdownTick = (n, final) => log('countdown', n, final);
+ui.onMinimapToggle = (v) => log('minimap', v);
+// the flow main.js should use: cover → load → HUD under the cover → reveal → countdown → control
+ui.onPlay = async (cfg) => {
   log('play', cfg);
+  await ui.showLoading({ mapId: cfg.mapId, mode: cfg.mode });
+  await sleep(1400); // "loadMap"
   if (cfg.mode === 'online') {
-    setTimeout(() => {
-      if (P.get('fail')) { ui.setNetStatus({ state: 'error', message: 'Místnost je plná (16/16).' }); return; }
-      ui.setNetStatus({ state: 'online' }); startHud();
-    }, 900);
-  } else startHud();
+    ui.setLoading('Připojuji se…');
+    await sleep(900);
+    if (P.get('fail')) { ui.setNetStatus({ state: 'error', message: 'Místnost je plná (16/16).' }); ui.showMain(); return; }
+    ui.setNetStatus({ state: 'online' });
+  }
+  startHud();
+  await ui.hideLoading();
+  const go = await ui.countdown(3);
+  log('GO', go);
 };
 ui.onResume = (x) => { log('resume', x); mode = 'hud'; road(bgNight()); ui.hidePause(); };
-ui.onRestart = () => { log('respawn'); ui.hidePause(); };
-ui.onQuit = () => { mode = 'menu'; ui.showMain(); };
+ui.onRestart = () => { log('respawn'); ui.hidePause(); ui.countdown(3); };
+ui.onQuit = () => ui.transition(() => { mode = 'menu'; ui.cancelCountdown(); ui.showMain(); });
 ui.onSettings = (s) => { log('settings', s); Object.assign(settings, s); };
 ui.onChat = (t) => { log('chat', t); ui.addChat({ name: 'Martin', text: t }); };
 ui.onChangeCar = () => { log('changeCar'); mode = 'menu'; };
@@ -211,6 +243,7 @@ function sim(dt) {
   vehicle.rpm = red * (0.55 + 0.47 * ph);
   vehicle.speed = (60 + vehicle.gear * 30 + ph * 25) / 3.6;
   if (P.get('shift')) { vehicle.rpm = red * 0.99; }
+  if (P.get('speed')) vehicle.speed = +P.get('speed') / 3.6;
 }
 let last = performance.now();
 function frame(now) {
@@ -220,7 +253,8 @@ function frame(now) {
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
-const bgNight = () => (P.get('bg') ? P.get('bg') === 'night' : ui.mapId === 'city');
+const bgNight = () => (P.get('bg') && P.get('bg') !== 'cockpit' ? P.get('bg') === 'night' : ui.mapId === 'city');
+if (P.get('mm') === '0') ui.setMinimapVisible(false); else ui.setMinimapVisible(true);
 function startHud() {
   mode = 'hud';
   road(bgNight());
@@ -242,10 +276,28 @@ function show(v) {
     if (v === 'garage-perf') { ui._gTab('perf'); ui.nav.garage.idx = 9; ui._paint(); } else { ui.nav.garage.idx = 2; ui._paint(); }
     return;
   }
-  ui.mapId = 'coast';
+  ui.mapId = P.get('map') || 'coast';
   ui.mode = 'online';
+  if (v === 'loading') { ui.showLoading({ mapId: ui.mapId, mode: 'solo', instant: true }); return; }
+  ui.resetSession();
+  ui.sess.dist = 12.43; ui.sess.top = 287.4;
   startHud();
   for (let i = 0; i < 120; i++) { sim(1 / 60); ui.updateHud(1 / 60, vehicle, extra); }
+  if (v === 'countdown') {
+    const n = P.get('n');
+    if (n == null) { const run = () => ui.countdown(3).then(() => setTimeout(run, 1600)); run(); return; }
+    ui.cdEl.classList.add('is-on');
+    const anims = ui._cdStep(+n, 3);
+    const t = P.get('t') != null ? +P.get('t') : 0.45;
+    for (const a of anims) { a.pause(); a.currentTime = t * 1000; }
+    return;
+  }
+  if (v === 'wipe') {
+    ui.fadeOut();
+    const t = P.get('t') != null ? +P.get('t') : 0.5;
+    for (const a of ui.wipe.anims) { a.pause(); a.currentTime = t * 500; }
+    return;
+  }
   if (v === 'pause') return ui.showPause();
   if (v === 'settings') { ui.showPause(); return ui._openSub('settings', 'pause'); }
   if (v === 'controls') { ui.showPause(); return ui._openSub('controls', 'pause'); }
@@ -278,10 +330,10 @@ if (P.get('shot')) {
   lab.classList.add('hidden');
   // headless screenshots freeze compositor animations mid-way → skip the entrance animations
   const st = document.createElement('style');
-  st.textContent = '#ui .dlg-in, #ui .dlg-in-x, #ui .dlg-in-r, #ui .dlg-players.is-on { animation: none !important; } #ui * { transition: none !important; }';
+  st.textContent = '#ui .dlg-in, #ui .dlg-in-x, #ui .dlg-in-r, #ui .dlg-players.is-on, #ui .dlg-load *, #ui .dlg-main__edge::after, #ui .dlg-main__band::after { animation: none !important; } #ui * { transition: none !important; }';
   document.head.appendChild(st);
 }
-for (const v of ['main', 'maps', 'online', 'garage', 'garage-perf', 'pause', 'settings', 'controls', 'hud', 'hud-chat', 'players']) {
+for (const v of ['main', 'maps', 'online', 'garage', 'garage-perf', 'pause', 'settings', 'controls', 'hud', 'hud-chat', 'players', 'countdown', 'loading', 'wipe']) {
   const b = document.createElement('button');
   b.textContent = v;
   if (v === view) b.className = 'on';
@@ -292,6 +344,7 @@ for (const v of ['main', 'maps', 'online', 'garage', 'garage-perf', 'pause', 'se
 // ------------------------------------------------------------------ ?test=1 : scripted interaction checks (console)
 if (P.get('test')) {
   const calls = [];
+  ui.onPlay = () => {}; // no loading flow during the scripted test
   const wrap = (k) => { const f = ui[k]; ui[k] = (...a) => { calls.push([k, a]); return f && f(...a); }; };
   ['onPlay', 'onPreview', 'onSaveTune', 'onSettings', 'onChat', 'onChangeCar', 'onGarageClose', 'onResume', 'onRefreshRooms'].forEach(wrap);
   const key = (k, opts = {}) => window.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...opts }));
@@ -361,7 +414,35 @@ if (P.get('test')) {
       ok(last('onPlay')[0].mapId !== 'coast', 'full room blocked');
       ui._play('online', 'city');
       ok(last('onPlay')[0].mode === 'online' && last('onPlay')[0].mapId === 'city', 'join city → onPlay(online)');
-      console.log('TEST DONE');
+      // v3: minimap toggle, countdown, cancel, transition, loading
+      ui.showHud();
+      const mm0 = ui.mmVisible;
+      key('m');
+      ok(ui.mmVisible === !mm0 && ui.mmEl.classList.contains('is-off') === mm0, 'M toggles minimap');
+      key('m');
+      const ticks = [];
+      ui.onCountdownTick = (n, f) => ticks.push(n + (f ? '!' : ''));
+      const t0 = performance.now();
+      ui.countdown(3).then(async (r) => {
+        const dt = performance.now() - t0;
+        ok(r === true && ticks.join(',') === '3,2,1,0!' && dt > 2900 && dt < 3400, `countdown resolves true at GO after ${Math.round(dt)} ms, ticks ${ticks}`);
+        const p2 = ui.countdown(3);
+        ui.showMain();
+        ok(ui.view === 'main' && !ui.busy, 'menu usable during countdown');
+        ui.cancelCountdown();
+        ok((await p2) === false && !ui.cdEl.classList.contains('is-on'), 'cancelCountdown resolves false + hides');
+        let inside = null;
+        const r2 = await ui.transition(() => { inside = ui.wipe.state; return 42; });
+        ok(inside === 'covered' && r2 === 42 && ui.wipe.state === 'clear' && !ui.busy, 'transition covers, runs fn, reveals');
+        await ui.showLoading({ mapId: 'city', mode: 'online' });
+        ok(ui.loadEl.classList.contains('is-on') && ui.busy && ui.ldName.textContent === 'Noční město', 'showLoading covered + map name');
+        const before = ui.view;
+        key('ArrowDown');
+        ok(ui.view === before && ui.nav.main.idx === ui.nav.main.idx, 'keys ignored while covered');
+        await ui.hideLoading();
+        ok(ui.wipe.state === 'clear' && !ui.busy && !ui.wipeEl.classList.contains('is-on'), 'hideLoading reveals');
+        console.log('TEST DONE');
+      });
     }, 50);
   }, 300);
 }

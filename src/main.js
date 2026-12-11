@@ -14,6 +14,9 @@ import { TireFx } from './fx/tireFx.js';
 import { EngineAudio } from './audio/engineAudio.js';
 import { UI } from './ui/ui.js';
 import { CameraRig } from './camera/cameraRig.js';
+import { Post } from './render/post.js';
+import { Mirrors } from './render/mirrors.js';
+import { SpeedFx } from './fx/speedFx.js';
 import { Net } from './net/net.js';
 import { RemotePlayers } from './net/remotePlayers.js';
 
@@ -35,7 +38,7 @@ function hideLoading() { loadingEl.classList.add('done'); }
 // ---------------------------------------------------------------- renderer
 const renderer = new THREE.WebGLRenderer({
   canvas,
-  antialias: settings.quality !== 'low',
+  antialias: settings.quality === 'low', // medium/high: MSAA happens in the post render target
   powerPreference: 'high-performance',
   stencil: false,
 });
@@ -51,6 +54,7 @@ let resScale = 1;
 let viewShift = 0; // fraction of the screen width the showroom car is shifted right (menu panel on the left)
 function applySize() {
   renderer.setPixelRatio(basePixelRatio() * resScale);
+  if (typeof post !== 'undefined' && post) post.setSize(window.innerWidth, window.innerHeight, renderer.getPixelRatio());
   renderer.setSize(window.innerWidth, window.innerHeight, false);
   camera.aspect = window.innerWidth / window.innerHeight;
   applyViewShift();
@@ -75,7 +79,13 @@ const physicsWorld = new PhysicsWorld();
 physicsWorld.map = showroom;
 
 const input = new Input(window);
-const rig = new CameraRig(camera, physicsWorld);
+const rig = new CameraRig(camera, physicsWorld, settings);
+rig.setMode(settings.camera || 'cockpit');
+var post = new Post(renderer, settings);
+const mirrors = new Mirrors(renderer, settings);
+const speedFx = new SpeedFx(gameScene, settings);
+const postParams = { speed: 0, nearMiss: 0, tunnel: 0, isNight: false, velocity: null };
+let lastNearMissCount = 0;
 const audio = new EngineAudio();
 const fx = new TireFx(gameScene, settings);
 const net = new Net();
@@ -110,11 +120,14 @@ let lightsOn = false;
 let soloClock = 0;
 let playerListShown = false;
 let playerName = 'Hráč';
+let sessionKm = 0;
+let sessionTop = 0;
 
 const prevPos = new THREE.Vector3();
 const prevQuat = new THREE.Quaternion();
 const pose = { position: new THREE.Vector3(), quaternion: new THREE.Quaternion() };
 const passBy = [];
+const passByCount = () => audioEnv.passByCount;
 const audioEnv = { tunnel: 0, passBy, passByCount: 0, cockpit: false };
 const others = [];
 
@@ -146,6 +159,7 @@ function setPlayerCar(id, tune, keepPose = false) {
   carView = new CarView(spec, tune, settings, { ownLight: true });
   activeScene.add(carView.object3D);
   rig.carView = carView;
+  mirrors.attach(carView);
   rig.carInfo = carView.info;
   if (keepPose && oldPos) {
     vehicle.reset(oldPos.clone().setY(oldPos.y - spec.dims.cgHeight), 0);
@@ -194,7 +208,6 @@ function enterGameScene() {
 
 async function loadMap(id) {
   if (map && mapId === id) return;
-  showLoading('NAČÍTÁM MAPU…');
   await new Promise((r) => requestAnimationFrame(() => r()));
   if (traffic) { traffic.dispose(); traffic = null; }
   if (map) { map.dispose(); map = null; }
@@ -206,7 +219,7 @@ async function loadMap(id) {
   traffic.setDensity(settings.trafficDensity);
   ui.setMinimap(map.minimap);
   // compile shaders up front so the first frames don't hitch
-  try { renderer.compile(gameScene, camera); } catch { /* ignore */ }
+  try { renderer.compile(gameScene, camera); post.compile(gameScene, camera); } catch { /* ignore */ }
 }
 
 function hashString(s) {
@@ -229,12 +242,66 @@ function pickSpawn() {
   return best;
 }
 
+const RESPAWN_SPEED = 27; // m/s (~100 km/h) after R / respawn
+const LANE_SPEEDS = [36, 30.5, 25]; // m/s ≈ traffic speed per lane (0 = fast/inner lane)
+const railPose = { position: new THREE.Vector3(), heading: 0 };
+const railSample = { normal: new THREE.Vector3() };
+const railHit = { normal: new THREE.Vector3(), depth: 0, velocity: new THREE.Vector3(), kind: '' };
+let rail = null;          // rolling-start rails during the countdown
+let countdownToken = 0;
+
 function respawn(atNearestRoad = false) {
   const p = atNearestRoad ? map.nearestRoadPose(vehicle.position) : pickSpawn();
-  vehicle.reset(p.position, p.heading);
+  vehicle.reset(p.position, p.heading, RESPAWN_SPEED);
   syncPose();
   fx.clear();
   rig.snap();
+}
+
+function railPlace(dt) {
+  const r = rail;
+  r.s += r.dir * r.speed * dt;
+  if (r.road.closed) r.s = ((r.s % r.road.length) + r.road.length) % r.road.length;
+  r.road.poseAt(r.s, r.lat, railPose);
+  const p = railPose.position;
+  map.sample(p.x, p.z, railSample, p.y + 0.5);
+  p.y = railSample.height;
+  let h = r.dir > 0 ? railPose.heading : railPose.heading + Math.PI;
+  if (h > Math.PI) h -= Math.PI * 2;
+  vehicle.reset(p, h, r.speed);
+  syncPose();
+}
+
+/** Rolling start: the car glides along its lane at traffic speed while the UI counts down 3-2-1-JEĎ. */
+async function startRun(spawn) {
+  const token = ++countdownToken;
+  const road = spawn && spawn.roadId != null && map.roads ? map.roads.find((r) => r.id === spawn.roadId) : null;
+  if (traffic) traffic.update(0, gameTime());
+  if (road && spawn.s != null) {
+    const dir = spawn.dir || 1;
+    const lane = spawn.lane || 0;
+    rail = { road, s: spawn.s, dir, lat: road.laneLateral(dir, lane), speed: LANE_SPEEDS[Math.min(lane, LANE_SPEEDS.length - 1)] };
+    for (let k = 0; k < 8; k++) { // don't start inside a traffic car
+      railPlace(0);
+      if (!traffic || !traffic.collide(vehicle.position, 4, railHit)) break;
+      rail.s += dir * 17;
+    }
+  } else {
+    rail = null;
+    vehicle.reset(spawn.position, spawn.heading, RESPAWN_SPEED);
+    syncPose();
+  }
+  fx.clear();
+  rig.snap();
+  state = 'countdown';
+  input.enabled = false;
+  ui.showHud();
+  if (ui.countdown) await ui.countdown(3);
+  else await new Promise((r) => setTimeout(r, 3000));
+  if (token !== countdownToken || state !== 'countdown') return;
+  rail = null;
+  state = 'driving';
+  input.enabled = !ui.chatOpen;
 }
 
 function gameTime() { return mode === 'online' && net.connected ? net.serverTime() : soloClock; }
@@ -256,6 +323,7 @@ ui.onSaveTune = (id, tune) => {
 ui.onPlay = async ({ mode: m, mapId: mid, carId: id, tune, name }) => {
   mode = m;
   playerName = name || 'Hráč';
+  await ui.showLoading({ mapId: mid, mode: m });
   settings.lastMap = mid;
   settings.save();
   if (tune) saveTune(id, tune);
@@ -263,7 +331,7 @@ ui.onPlay = async ({ mode: m, mapId: mid, carId: id, tune, name }) => {
     await loadMap(mid);
     setPlayerCar(id, tune || tuneFor(id));
     if (mode === 'online') {
-      showLoading('PŘIPOJUJI SE…');
+      ui.setLoading('Připojuji se k serveru…');
       ui.setNetStatus({ state: 'connecting' });
       await net.connect({ name: playerName, mapId: mid, carId: id, tune: carTune });
       if (remote) remote.dispose();
@@ -280,7 +348,6 @@ ui.onPlay = async ({ mode: m, mapId: mid, carId: id, tune, name }) => {
     }
   } catch (e) {
     console.error(e);
-    hideLoading();
     if (mode === 'online') {
       ui.setNetStatus({ state: 'error', message: e.message });
       ui.toast(e.message || 'Připojení selhalo');
@@ -291,14 +358,13 @@ ui.onPlay = async ({ mode: m, mapId: mid, carId: id, tune, name }) => {
     return;
   }
   enterGameScene();
-  respawn(false);
   try { await audio.start(); } catch (e) { console.warn('audio start failed', e); }
   audio.setVolume(settings.volume);
   audio.setMuted(settings.muted);
-  input.enabled = true;
-  state = 'driving';
-  ui.showHud();
-  hideLoading();
+  await ui.hideLoading();
+  sessionKm = 0;
+  sessionTop = 0;
+  startRun(pickSpawn());
   if (mode === 'online') ui.addChat({ system: true, text: `Připojeno jako ${net.self ? net.self.name : playerName}. Chat: T, hráči: Tab.` });
 };
 
@@ -320,7 +386,12 @@ ui.onRestart = () => {
   resume();
 };
 
-ui.onQuit = () => {
+ui.onCountdownTick = (n, final) => { if (audio.countdownBeep) audio.countdownBeep(final); };
+
+ui.onQuit = () => ui.transition(() => {
+  countdownToken++;
+  rail = null;
+  ui.cancelCountdown();
   if (mode === 'online') { net.disconnect(); if (remote) { remote.dispose(); remote = null; } }
   mode = 'solo';
   state = 'menu';
@@ -328,7 +399,7 @@ ui.onQuit = () => {
   audio.setMuted(true);
   enterShowroom();
   ui.showMain();
-};
+});
 
 ui.onChangeCar = () => {
   // pause → garage: show the car in the showroom; online the world keeps running for others
@@ -425,7 +496,7 @@ function frame(now) {
   if (driving) {
     if (input.consume('pause')) pause();
     if (input.consume('reset')) respawn(true);
-    if (input.consume('camera')) { rig.next(); carView.setInterior(rig.mode.id === 'cockpit'); }
+    if (input.consume('camera')) { rig.next(); settings.camera = rig.mode.id; settings.save(); carView.setInterior(rig.mode.id === 'cockpit'); }
     if (input.consume('shiftUp')) vehicle.shiftUp();
     if (input.consume('shiftDown')) vehicle.shiftDown();
     if (input.consume('lights')) { lightsOn = !lightsOn; carView.setHeadlights(lightsOn || map.isNight); }
@@ -447,7 +518,10 @@ function frame(now) {
   const simulate = state !== 'paused' || mode === 'online';
   if (simulate && state !== 'garage') soloClock += inGame ? dt : 0;
 
-  if (simulate) {
+  if (state === 'countdown' && rail) {
+    railPlace(dt);
+    acc = 0;
+  } else if (simulate) {
     acc += dt;
     let steps = 0;
     while (acc >= PHYSICS_DT && steps < MAX_STEPS) {
@@ -469,36 +543,58 @@ function frame(now) {
   }
 
   carView.update(vehicle, dt, pose);
+  if (inGame) {
+    audioEnv.passByCount = traffic ? traffic.nearby(pose.position, 45, passBy) : 0;
+    audioEnv.tunnel = map.tunnelFactor ? map.tunnelFactor(pose.position) : 0;
+  }
   if (!inGame) rig.orbit(dt, pose, vehicle.spec);
-  else rig.update(dt, pose, vehicle, driving && input.controls.lookBack);
+  else rig.update(dt, pose, vehicle, driving && input.controls.lookBack, audioEnv);
 
   if (inGame) {
+    if (state === 'driving') {
+      const v = Math.abs(vehicle.speed);
+      sessionKm += (v * dt) / 1000;
+      if (v * 3.6 > sessionTop) sessionTop = v * 3.6;
+    }
     fx.update(dt, vehicle);
     if (mode === 'online' && net.connected) {
       net.lights = lightsOn || !!map.isNight;
       net.horn = !!input.controls.horn;
       net.sendState(vehicle);
     }
-    if (state === 'driving' || (state === 'paused' && mode === 'online')) {
+    if (state === 'driving' || state === 'countdown' || (state === 'paused' && mode === 'online')) {
       audioEnv.cockpit = rig.mode.id === 'cockpit';
-      audioEnv.tunnel = map.tunnelFactor ? map.tunnelFactor(pose.position) : 0;
-      audioEnv.passByCount = traffic ? traffic.nearby(pose.position, 45, passBy) : 0;
       audio.setListener(camera);
+      // extra audio accent on very close passes (rig detects them at closest approach)
+      if (rig.nearMissCount !== lastNearMissCount) {
+        lastNearMissCount = rig.nearMissCount;
+        if (audio.nearMiss && rig.nearMiss > 0.35) audio.nearMiss(rig.nearMiss, passByCount() ? passBy[0].side : 1);
+      }
       audio.horn(driving && !!input.controls.horn);
       audio.update(dt, vehicle, audioEnv);
     }
-    if (state === 'driving' || state === 'paused') {
+    if (state === 'driving' || state === 'countdown' || state === 'paused') {
       const count = remote ? remote.others(others) : 0;
       if (typeof count === 'number') others.length = count;
       ui.updateHud(dt, vehicle, {
         fps: fpsEma, cameraName: rig.mode.name, autoShift: settings.autoShift,
         players: remote ? remote.count + 1 : 1, others,
+        distanceKm: sessionKm, topSpeedKmh: sessionTop,
       });
     }
     map.update(dt, pose.position, camera);
+    speedFx.update(dt, camera, vehicle.velocity, audioEnv.tunnel);
+    if (rig.mode.id === 'cockpit') mirrors.update(gameScene, pose);
+    postParams.speed = vehicle.velocity.length();
+    postParams.nearMiss = rig.nearMiss || 0;
+    postParams.tunnel = audioEnv.tunnel;
+    postParams.isNight = !!map.isNight;
+    postParams.velocity = vehicle.velocity;
+  } else {
+    postParams.speed = 0; postParams.nearMiss = 0; postParams.tunnel = 0; postParams.isNight = false; postParams.velocity = null;
   }
 
-  renderer.render(activeScene, camera);
+  post.render(activeScene, camera, dt, postParams);
 
   // dynamic resolution (ignore throttled/background frames where the gap isn't GPU-bound)
   if (settings.dynamicResolution) {
@@ -508,7 +604,11 @@ function frame(now) {
       const old = resScale;
       if (frameMsEma > 18.5 && frameMsEma < 45 && resScale > 0.6) resScale = Math.max(0.6, resScale - 0.1);
       else if (frameMsEma < 14.5 && resScale < 1) resScale = Math.min(1, resScale + 0.05);
-      if (old !== resScale) renderer.setPixelRatio(basePixelRatio() * resScale);
+      if (old !== resScale) {
+        renderer.setPixelRatio(basePixelRatio() * resScale);
+        post.setSize(window.innerWidth, window.innerHeight, renderer.getPixelRatio());
+        mirrors.interval = resScale < 0.85 ? 2 : 1;
+      }
     }
   }
 }

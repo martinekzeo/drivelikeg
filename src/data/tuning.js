@@ -20,7 +20,7 @@ export const TUNE_LIMITS = {
   gearing: [-1, 1], rideHeight: [-0.06, 0.04], camber: [0, 8], tint: [0, 1],
 };
 
-const ENGINE_TORQUE = [1.0, 1.10, 1.22, 1.36];
+const ENGINE_TORQUE = [1.0, 1.12, 1.27, 1.45];
 const ENGINE_REV_GAIN = [0, 0, 100, 300];   // rpm added to redline / limiter
 const WEIGHT_MASS = [1.0, 0.95, 0.90];
 const TYRE_GRIP = [1.0, 1.07, 1.15];
@@ -34,9 +34,9 @@ const BRAKE_TORQUE = [1.0, 1.15, 1.3];
 export const PERF_PARTS = {
   engine: [
     { name: 'Sériový', desc: 'Tovární motor bez úprav.' },
-    { name: 'Stage 1', desc: 'Přeprogramovaná řídicí jednotka a sportovní sání. +10 % točivého momentu.' },
-    { name: 'Stage 2', desc: 'Sportovní výfuk, větší chladič a ostřejší vačky. +22 % momentu, o kousek vyšší otáčky.' },
-    { name: 'Stage 3', desc: 'Kompletně postavený závodní motor. +36 % momentu a o 300 ot/min vyšší omezovač.' },
+    { name: 'Stage 1', desc: 'Přeprogramovaná řídicí jednotka a sportovní sání. +12 % točivého momentu.' },
+    { name: 'Stage 2', desc: 'Sportovní výfuk, větší chladič a ostřejší vačky. +27 % momentu, o kousek vyšší otáčky.' },
+    { name: 'Stage 3', desc: 'Kompletně postavený závodní motor. +45 % momentu a o 300 ot/min vyšší omezovač.' },
   ],
   weight: [
     { name: 'Sériová', desc: 'Plná výbava, klimatizace i zadní sedačky.' },

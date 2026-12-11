@@ -1,10 +1,12 @@
 // DRIVE LIKE G – HTML overlay UI in the low-poly style: main menu, map select, online rooms, garage
-// (looks + performance tuning), pause, settings, controls, HUD (speedo, heading-up minimap, chat,
-// player list, info), toasts.
+// (looks + performance tuning), pause, settings, controls, HUD (speed box with rpm strip, heading-up
+// minimap, session chips, chat, player list), countdown (3 · 2 · 1 · JEĎ!), wipe transitions +
+// loading screen, toasts.
 //
-// Performance (MacBook Air): HUD text is throttled to ~20 Hz and only written on change (Slot);
-// the speedo + minimap are small canvases with pre-rendered layers; no per-frame allocations in
-// updateHud(); no backdrop-filter anywhere; animations use transform/opacity only.
+// Performance (MacBook Air): HUD speed text ~15 Hz, chips 4 Hz, all written only on change (Slot);
+// the rpm strip is quantised to segments (DOM touched only when a segment changes); the minimap is a
+// small canvas with a pre-rendered road layer; no backdrop-filter anywhere; animations use
+// transform/opacity only (WAAPI).
 //
 // Input: ↑/↓ (W/S, Tab) move focus, ←/→ (A/D) change the focused value, Enter/Space activate,
 // Esc/Backspace go back one level. On the top pause screen Esc is NOT handled here (the game's Input
@@ -16,7 +18,7 @@
 
 import './ui.css';
 import * as UISND from '../audio/uiSounds.js';
-import { Speedo, Minimap } from './gauges.js';
+import { Minimap } from './gauges.js';
 
 // ---------------------------------------------------------------- sounds (guarded)
 const SND = UISND.uiSounds || {};
@@ -33,8 +35,28 @@ function sndCall(name, v) {
 const NAME_KEY = 'dlg.name';
 const CAR_KEY = 'dlg.ui.car';
 const MAX_PLAYERS = 16;
-const HUD_TEXT_INTERVAL = 0.05; // 20 Hz
+const HUD_TEXT_INTERVAL = 1 / 15; // speed/gear text ~15 Hz (no jitter)
+const HUD_CHIP_INTERVAL = 0.25;   // session chips 4 Hz
 const FPS_INTERVAL = 0.25;
+const MM_KEY = 'dlg.ui.minimap';
+const RPM_SEGS = 26;
+const WIPE_IN_MS = 420;
+const WIPE_OUT_MS = 520;
+const TIP_INTERVAL = 4200;
+const TIPS = [
+  'Mezerník je ruční brzda – smykem projedeš i ostrou nájezdovku.',
+  'C přepíná kameru: kokpit, za autem, kapota, nárazník.',
+  'Podrž Tab a uvidíš všechny hráče v místnosti.',
+  'B je pohled dozadu – hlídej, kdo se ti lepí na zadek.',
+  'Zasekl ses? R tě vrátí zpátky na silnici.',
+  'T nebo Enter otevře chat.',
+  'M schová nebo ukáže minimapu.',
+  'Q / E řadí ručně, automat vypneš v Nastavení.',
+  'L zapíná světla, H troubí.',
+  'Krátké převody = rychlejší rozjezd, dlouhé = vyšší maximálka.',
+  'V garáži si vyladíš lak, kola, motor i podvozek.',
+  'Provoz jezdí vpravo – vnitřní pruh je nejrychlejší.',
+];
 const CAM_TOAST_TIME = 1.8;
 
 const DRIVE_LABEL = { FWD: 'Přední náhon', RWD: 'Zadní náhon', AWD: 'Pohon 4×4' };
@@ -248,6 +270,25 @@ export class UI {
     this.plBuilt = 0;
     this.plList = null;
     this.mmLast = { ok: false, x: 0, z: 0, h: 0, others: null };
+    this.chipTimer = 0;
+    this.rpmDisp = 0;
+    this.rpmLit = -1;
+    this.spdShown = -1;
+    this.spdSmooth = 0;
+    this.shakeT = 0;
+    this.shakeOn = false;
+    this.sess = { dist: 0, top: 0 };
+    this.lastOdo = null;
+    this.lastTop = null;
+    this.engine = { idle: 800, redline: 7000, max: 7400 };
+    this.mmVisible = true;
+    try { this.mmVisible = localStorage.getItem(MM_KEY) !== '0'; } catch { /* ignore */ }
+    this.minimapKey = true;          // UI toggles the minimap on M while driving (set false if Input owns M)
+    this.onMinimapToggle = null;     // optional (visible) => {}
+    this.onCountdownTick = null;     // optional (n, final) => {}  n = 3,2,1 then 0 at GO (final = true)
+    this.cd = null;                  // running countdown state
+    this.wipe = { state: 'clear', anims: [], p: null };
+    this.busy = false;               // true while the screen is covered (menus ignore input)
 
     this._computeStatRanges();
     this._buildMain();
@@ -258,6 +299,8 @@ export class UI {
     this._buildSettings();
     this._buildControls();
     this._buildHud();
+    this._buildCountdown();
+    this._buildWipe();
     this.toastLayer = h('div', 'dlg-toasts');
     this.toastEl = h('div', 'dlg-toast');
     this.toastEl.append(h('i'), (this.toastTxt = h('span')));
@@ -866,6 +909,7 @@ export class UI {
     snd('start');
     this.mode = mode;
     this.mapId = mapId;
+    this.resetSession();
     const name = this.name.trim() || 'Hráč';
     this.onPlay({ mode, mapId, carId: spec.id, tune: clone(this.tunes[spec.id]), name });
   }
@@ -1048,11 +1092,12 @@ export class UI {
   _gCar(i) {
     const n = this.cars.length;
     if (!n) return;
+    const dir = i > this.gIdx ? 1 : -1;
     i = ((i % n) + n) % n;
     if (i === this.gIdx) return;
     this.gIdx = i;
     snd('tick');
-    this._gRefresh(true);
+    this._gRefresh(true, dir);
     this._gPreview();
   }
 
@@ -1077,7 +1122,7 @@ export class UI {
     return dirty;
   }
 
-  _gRefresh(animate) {
+  _gRefresh(animate, dir = 1) {
     const spec = this._gSpec();
     const n = this.cars.length;
     this.gCarIdx.textContent = `${String(this.gIdx + 1).padStart(2, '0')} / ${String(n).padStart(2, '0')}`;
@@ -1094,7 +1139,20 @@ export class UI {
     this._gRefreshStats();
     this._gDirty();
     if (animate && this.gCarName.animate) {
-      this.gCarName.animate([{ opacity: 0, transform: 'translateY(8px) skewX(-6deg)' }, { opacity: 1, transform: 'none' }], { duration: 300, easing: 'cubic-bezier(.2,.9,.3,1.2)' });
+      // carousel: name/chips/tagline sweep in from the travel direction, staggered
+      const ease = 'cubic-bezier(.2,.9,.25,1.1)';
+      for (const a of this.gAnims || []) a.cancel();
+      const sweep = (el, dx, delay, dur) => el.animate(
+        [{ opacity: 0, transform: `translate3d(${dx}px,0,0) skewX(${-dir * 10}deg)` }, { opacity: 1, transform: 'none' }],
+        { duration: dur, delay, easing: ease, fill: 'backwards' },
+      );
+      this.gAnims = [
+        sweep(this.gCarName, dir * 70, 0, 380),
+        sweep(this.gCarIdx, dir * 30, 0, 300),
+        sweep(this.gChips, dir * 40, 50, 340),
+        sweep(this.gTag, dir * 24, 90, 360),
+        this.gSel.animate([{ transform: `translateX(${-dir * 6}px)` }, { transform: 'none' }], { duration: 260, easing: ease }),
+      ];
     }
   }
 
@@ -1333,44 +1391,57 @@ export class UI {
   // ============================================================== HUD
   _buildHud() {
     const L = this._layer('hud', 'dlg-hud');
-    // info (top-left)
+    // top-left: one slim row of dark chips (map · players · session distance · top speed · fps)
     const info = h('div', 'dlg-info');
-    const mapPl = (this.hMap = h('div', 'dlg-info__map dlg-plate'));
-    mapPl.append(h('i'), (this.hMapName = h('b', null, '')));
-    const row = h('div', 'dlg-info__row');
-    const pl = (this.hPl = h('div', 'dlg-info__pl dlg-plate'));
-    pl.innerHTML = I.people;
+    const strip = h('div', 'dlg-strip');
+    const cMap = (this.hMap = h('div', 'dlg-hc dlg-hc--map'));
+    cMap.append(h('i'), (this.hMapName = h('b', null, '')));
+    const cPl = (this.hPl = h('div', 'dlg-hc dlg-hc--pl'));
+    cPl.innerHTML = I.people;
     this.hPlNum = h('b', null, '0');
     this.hPlTxt = h('span', null, 'online');
-    pl.append(this.hPlNum, this.hPlTxt);
-    this.hudFps = h('div', 'dlg-fps dlg-plate');
+    cPl.append(this.hPlNum, this.hPlTxt);
+    const cOdo = h('div', 'dlg-hc');
+    this.hOdo = h('b', 'tnum', '0,0');
+    cOdo.append(this.hOdo, h('span', null, 'km'));
+    const cTop = h('div', 'dlg-hc');
+    this.hTop = h('b', 'tnum', '0');
+    cTop.append(h('span', null, 'max'), this.hTop, h('span', null, 'km/h'));
+    this.hudFps = h('div', 'dlg-hc dlg-fps tnum');
     this.hudFps.classList.toggle('is-on', this.local.showFps);
     this.sFps = new Slot(this.hudFps);
-    row.append(pl, this.hudFps);
-    const cam = (this.hCam = h('div', 'dlg-cam dlg-plate'));
+    strip.append(cMap, cPl, cOdo, cTop, this.hudFps);
+    const cam = (this.hCam = h('div', 'dlg-hc dlg-cam'));
     cam.innerHTML = I.cam;
-    this.hCamTxt = h('span');
+    this.hCamTxt = h('b');
     cam.appendChild(this.hCamTxt);
-    info.append(mapPl, row, cam);
+    info.append(strip, cam);
 
-    // minimap (top-right)
-    const mm = h('div', 'dlg-mm');
+    // minimap (top-right, small, M toggles)
+    const mm = (this.mmEl = h('div', 'dlg-mm'));
     const mc = h('canvas');
-    mm.append(h('div', 'dlg-mm__bg'), mc, h('div', 'dlg-mm__rim'));
-    this.minimap = new Minimap(mc, 210);
+    mm.append(h('div', 'dlg-mm__bg'), mc);
+    this.minimap = new Minimap(mc, 164, 340);
+    mm.classList.toggle('is-off', !this.mmVisible);
 
-    // speedo (bottom-right)
-    const sp = h('div', 'dlg-speedo');
-    const sc = h('canvas');
-    this.speedo = new Speedo(sc, 250);
-    const num = h('div', 'dlg-speedo__num');
-    const spd = h('b', null, '0');
-    num.append(spd, h('span', null, 'KM/H'));
-    const gear = (this.hGear = h('div', 'dlg-gear'));
+    // speed box (bottom-right): rpm strip, gear, big italic number
+    const sp = (this.hSpd = h('div', 'dlg-spd'));
+    const box = h('div', 'dlg-spd__box');
+    const rpm = h('div', 'dlg-rpm');
+    this.hRed = h('i', 'dlg-rpm__red');
+    this.hRpm = h('i', 'dlg-rpm__fill');
+    rpm.append(h('i', 'dlg-rpm__track'), this.hRed, this.hRpm);
+    const row = h('div', 'dlg-spd__row');
+    const gear = (this.hGear = h('div', 'dlg-spd__gear'));
     const gb = h('b', null, 'N');
-    gear.appendChild(gb);
-    this.hGearMode = h('span', 'dlg-gear__mode', 'A');
-    sp.append(sc, num, gear, this.hGearMode);
+    this.hGearMode = h('span', null, 'AUTO');
+    gear.append(gb, this.hGearMode);
+    const num = h('div', 'dlg-spd__num');
+    const spd = h('b', 'tnum', '0');
+    num.append(spd, h('span', null, 'km/h'));
+    row.append(gear, num);
+    box.append(rpm, row);
+    sp.appendChild(box);
     this.sSpeed = new Slot(spd);
     this.sGear = new Slot(gb);
 
@@ -1414,6 +1485,294 @@ export class UI {
     L.append(info, mm, sp, chat, plw);
   }
 
+  _setEngine(spec) {
+    const e = (spec && spec.engine) || {};
+    const red = e.redline || 7000;
+    const max = Math.max(red * 1.02, e.maxRpm || red * 1.06);
+    this.engine.idle = e.idleRpm || 800;
+    this.engine.redline = red;
+    this.engine.max = max;
+    const f = clamp(red / max, 0, 1);
+    // red zone starts at the first segment whose centre is past the redline
+    const seg = Math.floor(f * RPM_SEGS);
+    this.hRed.style.clipPath = `inset(0 0 0 ${((seg / RPM_SEGS) * 100).toFixed(2)}%)`;
+    this.rpmLit = -1;
+  }
+
+  // ============================================================== COUNTDOWN
+  _buildCountdown() {
+    const L = (this.cdEl = h('div', 'dlg-cd'));
+    const stage = h('div', 'dlg-cd__stage');
+    this.cdRing = h('i', 'dlg-cd__ring');
+    this.cdPlate = h('i', 'dlg-cd__plate');
+    this.cdNum = h('div', 'dlg-cd__num');
+    stage.append(this.cdRing, this.cdPlate, this.cdNum);
+    const pips = h('div', 'dlg-cd__pips');
+    this.cdPips = [];
+    for (let i = 0; i < 4; i++) this.cdPips.push(pips.appendChild(h('i')));
+    this.cdCap = h('div', 'dlg-cd__cap', 'Připrav se');
+    L.append(stage, this.cdCap, pips);
+    this.root.appendChild(L);
+  }
+
+  /** One countdown step. n > 0 = number, n = 0 = "JEĎ!". Returns the animations (for the lab). */
+  _cdStep(n, total) {
+    const go = n === 0;
+    const L = this.cdEl;
+    const accent = go ? 'var(--mint)' : n === 1 ? 'var(--yellow)' : n === 2 ? 'var(--orange)' : 'var(--coral)';
+    L.style.setProperty('--acc', accent);
+    L.classList.toggle('is-go', go);
+    this.cdNum.textContent = go ? 'JEĎ!' : String(n);
+    this.cdCap.textContent = go ? 'Plný plyn' : n === total ? 'Připrav se' : n === 1 ? 'Pozor' : 'Připrav se';
+    const idx = go ? 3 : clamp(3 - n, 0, 2);
+    this.cdPips.forEach((p, i) => { p.classList.toggle('is-on', i <= idx); p.classList.toggle('is-cur', i === idx); });
+    for (const a of this.cdAnims || []) a.cancel();
+    if (!this.cdNum.animate) return [];
+    const pop = 'cubic-bezier(.2,.9,.25,1)';
+    const inq = 'cubic-bezier(.55,0,.8,.4)';
+    const dur = go ? 1100 : 1000;
+    const rot = go ? -4 : (n % 2 ? -9 : 8);
+    const sk = 'skewX(-10deg)';
+    const lin = { duration: dur, easing: 'linear', fill: 'both' };
+    this.cdAnims = [
+      this.cdNum.animate([
+        { opacity: 0, transform: `translate3d(0,0,0) scale(2.3) rotate(${rot}deg) ${sk}`, easing: pop },
+        { opacity: 1, transform: `translate3d(0,0,0) scale(.92) rotate(${(-rot * 0.25).toFixed(2)}deg) ${sk}`, offset: 0.14, easing: 'ease-out' },
+        { opacity: 1, transform: `translate3d(0,0,0) scale(1) rotate(0deg) ${sk}`, offset: 0.26 },
+        { opacity: 1, transform: `translate3d(0,-3px,0) scale(.985) rotate(0deg) ${sk}`, offset: 0.8, easing: inq },
+        go ? { opacity: 0, transform: `translate3d(0,-10px,0) scale(1.25) rotate(0deg) ${sk}` }
+          : { opacity: 0, transform: `translate3d(0,-14px,0) scale(.8) rotate(0deg) ${sk}` },
+      ], lin),
+      this.cdPlate.animate([
+        { opacity: 1, transform: 'skewX(-16deg) scaleX(0)', easing: pop },
+        { opacity: 1, transform: 'skewX(-16deg) scaleX(1.06)', offset: 0.12, easing: 'ease-out' },
+        { opacity: 1, transform: 'skewX(-16deg) scaleX(1)', offset: 0.2 },
+        { opacity: 1, transform: 'skewX(-16deg) scaleX(1)', offset: 0.8, easing: inq },
+        { opacity: 0, transform: 'skewX(-16deg) scaleX(.7)' },
+      ], lin),
+      this.cdRing.animate([
+        { opacity: 0.85, transform: 'rotate(-8deg) scale(.5)' },
+        { opacity: 0, transform: 'rotate(6deg) scale(1.55)' },
+      ], { duration: 560, delay: 80, easing: 'cubic-bezier(.1,.7,.3,1)', fill: 'both' }),
+      this.cdCap.animate([
+        { opacity: 0, transform: 'translate3d(0,8px,0)', easing: pop },
+        { opacity: 1, transform: 'none', offset: 0.2 },
+        { opacity: 1, transform: 'none', offset: 0.82 },
+        { opacity: 0, transform: 'none' },
+      ], lin),
+    ];
+    return this.cdAnims;
+  }
+
+  /**
+   * Big animated 3 · 2 · 1 · JEĎ!  Resolves true at GO (the "JEĎ!" keeps animating out ~1 s),
+   * or false if cancelled. Never blocks input. Calls this.onCountdownTick(n, final) per step.
+   */
+  countdown(seconds = 3) {
+    this.cancelCountdown();
+    const total = Math.max(1, Math.round(seconds) || 3);
+    return new Promise((resolve) => {
+      const cd = (this.cd = { n: total, timer: 0, resolve, total });
+      this.cdEl.classList.add('is-on');
+      const tick = () => {
+        if (this.cd !== cd) return;
+        const n = cd.n;
+        this._cdStep(n, total);
+        try { if (this.onCountdownTick) this.onCountdownTick(n, n === 0); } catch { /* ignore */ }
+        if (n === 0) {
+          cd.resolve = null;
+          resolve(true);
+          cd.timer = setTimeout(() => { if (this.cd === cd) { this.cd = null; this.cdEl.classList.remove('is-on'); } }, 1150);
+          return;
+        }
+        cd.n--;
+        cd.timer = setTimeout(tick, 1000);
+      };
+      tick();
+    });
+  }
+
+  /** Stops a running countdown (resolves its promise with false) and hides it. */
+  cancelCountdown() {
+    const cd = this.cd;
+    if (!cd) return;
+    this.cd = null;
+    clearTimeout(cd.timer);
+    for (const a of this.cdAnims || []) a.cancel();
+    this.cdEl.classList.remove('is-on');
+    if (cd.resolve) cd.resolve(false);
+  }
+
+  get countingDown() { return !!(this.cd && this.cd.resolve); }
+
+  // ============================================================== WIPE / LOADING
+  _buildWipe() {
+    const W = (this.wipeEl = h('div', 'dlg-wipe'));
+    this.wipeAcc = h('div', 'dlg-wipe__slab dlg-wipe__slab--acc');
+    this.wipeInk = h('div', 'dlg-wipe__slab');
+    const ld = (this.loadEl = h('div', 'dlg-load'));
+    const thumb = (this.ldThumb = h('div', 'dlg-load__thumb'));
+    const txt = h('div', 'dlg-load__txt');
+    this.ldKick = h('div', 'dlg-kicker', 'Jezdit sám');
+    this.ldName = h('h1', 'dlg-load__name');
+    this.ldDesc = h('p', 'dlg-load__desc');
+    const status = h('div', 'dlg-load__status');
+    const bar = h('div', 'dlg-load__bar');
+    bar.appendChild(h('i'));
+    this.ldMsg = h('span', null, 'Načítám mapu…');
+    status.append(bar, this.ldMsg);
+    txt.append(this.ldKick, this.ldName, this.ldDesc, status);
+    const tip = h('div', 'dlg-load__tip');
+    tip.append(h('b', null, 'Tip'), (this.ldTip = h('span')));
+    ld.append(thumb, txt, tip);
+    W.append(this.wipeAcc, this.wipeInk, ld);
+    this.root.appendChild(W);
+    this.tipIdx = (Math.random() * TIPS.length) | 0;
+    this.tipTimer = 0;
+  }
+
+  _wipeAnim(cover, instant) {
+    const w = this.wipe;
+    for (const a of w.anims) { try { a.commitStyles(); } catch { /* not rendered */ } a.cancel(); }
+    w.anims = [];
+    const ink = this.wipeInk, acc = this.wipeAcc;
+    const ms = instant ? 0 : cover ? WIPE_IN_MS : WIPE_OUT_MS;
+    const ease = 'cubic-bezier(.75,0,.25,1)';
+    const at = (x) => `translate3d(${x}%,0,0) skewX(-14deg)`;
+    if (!ink.animate || ms === 0) {
+      ink.style.transform = acc.style.transform = at(cover ? 0 : -135);
+      return Promise.resolve();
+    }
+    // the accent leads on the way in and trails on the way out
+    const opt = (delay) => ({ duration: ms, delay, easing: ease, fill: 'forwards' });
+    const a1 = acc.animate([{ transform: at(cover ? -135 : 0) }, { transform: at(cover ? 0 : 135) }], opt(cover ? 0 : 50));
+    const a2 = ink.animate([{ transform: at(cover ? -135 : 0) }, { transform: at(cover ? 0 : 135) }], opt(cover ? 50 : 0));
+    w.anims = [a1, a2];
+    // timer fallback: `finished` never settles while the tab is hidden (no animation frames)
+    return new Promise((resolve) => {
+      const t = setTimeout(resolve, ms + 50 + 40);
+      Promise.all([a1.finished, a2.finished]).then(() => { clearTimeout(t); resolve(); }, () => {});
+    });
+  }
+
+  /** Covers the screen with the angled wipe. Resolves once fully covered. */
+  fadeOut(opts = {}) {
+    const w = this.wipe;
+    this.busy = true;
+    this.wipeEl.classList.add('is-on');
+    if (w.state === 'covered' || w.state === 'covering') return w.p || Promise.resolve();
+    w.state = 'covering';
+    const p = (w.p = this._wipeAnim(true, opts.instant).then(() => {
+      if (w.p === p) { w.state = 'covered'; w.p = null; }
+    }));
+    return p;
+  }
+
+  /** Reveals the screen again (hides the loading screen). Resolves when the wipe has left. */
+  fadeIn(opts = {}) {
+    const w = this.wipe;
+    if (w.state === 'clear') { this.busy = false; return Promise.resolve(); }
+    if (w.state === 'revealing') return w.p || Promise.resolve();
+    this._loadingOff();
+    w.state = 'revealing';
+    const p = (w.p = (async () => {
+      if (!opts.instant) await new Promise((r) => setTimeout(r, this.loadEl.classList.contains('was-on') ? 160 : 0));
+      if (w.p !== p) return;
+      this.loadEl.classList.remove('was-on');
+      await this._wipeAnim(false, opts.instant);
+      if (w.p !== p) return;
+      w.state = 'clear';
+      w.p = null;
+      this.busy = false;
+      this.wipeEl.classList.remove('is-on');
+      // park both slabs left for the next cover
+      this.wipeInk.getAnimations?.().forEach((a) => a.cancel());
+      this.wipeAcc.getAnimations?.().forEach((a) => a.cancel());
+      w.anims = [];
+      this.wipeInk.style.transform = '';
+      this.wipeAcc.style.transform = '';
+    })());
+    return p;
+  }
+
+  /**
+   * fadeOut → await fn() → fadeIn. Returns fn's result. The screen is revealed even if fn throws
+   * (the error is re-thrown afterwards).
+   */
+  async transition(fn) {
+    await this.fadeOut();
+    try {
+      return typeof fn === 'function' ? await fn() : await fn;
+    } finally {
+      await this.fadeIn();
+    }
+  }
+
+  /**
+   * Covers the screen (if needed) and shows the loading screen for a map.
+   * o = { mapId, mode: 'solo'|'online', message }. Resolves once covered.
+   */
+  async showLoading(o = {}) {
+    const m = this.maps.find((x) => x.id === (o.mapId || this.mapId)) || null;
+    const mode = o.mode || this.mode;
+    this.ldKick.textContent = mode === 'online' ? 'Hrát s kamarády' : 'Jezdit sám';
+    this.ldKick.className = 'dlg-kicker' + (mode === 'online' ? ' dlg-kicker--mint' : '');
+    this.ldName.textContent = m ? m.name : 'Načítám';
+    this.ldDesc.textContent = m ? m.description || '' : '';
+    this.ldThumb.innerHTML = m ? mapThumb(m) : '';
+    this.ldThumb.style.display = m ? '' : 'none';
+    this.loadEl.style.setProperty('--acc', (m && m.thumbColor) || 'var(--yellow)');
+    this.setLoading(o.message || (mode === 'online' ? 'Připojuji se…' : 'Načítám mapu…'));
+    this._nextTip();
+    clearInterval(this.tipTimer);
+    this.tipTimer = setInterval(() => this._nextTip(true), TIP_INTERVAL);
+    await this.fadeOut({ instant: o.instant });
+    if (this.wipe.state === 'covered') this.loadEl.classList.add('is-on', 'was-on');
+  }
+
+  /** Updates the status line under the loading bar. */
+  setLoading(message) { if (this.ldMsg) this.ldMsg.textContent = message || ''; }
+
+  /** Reveals the game (same as fadeIn). */
+  hideLoading() { return this.fadeIn(); }
+
+  _loadingOff() {
+    clearInterval(this.tipTimer);
+    this.tipTimer = 0;
+    this.loadEl.classList.remove('is-on');
+  }
+
+  _nextTip(animate) {
+    this.tipIdx = (this.tipIdx + 1) % TIPS.length;
+    this.ldTip.textContent = TIPS[this.tipIdx];
+    if (animate && this.ldTip.animate) this.ldTip.animate([{ opacity: 0, transform: 'translateX(10px)' }, { opacity: 1, transform: 'none' }], { duration: 320, easing: 'ease-out' });
+  }
+
+  // ============================================================== minimap toggle
+  /** Shows/hides the HUD minimap (remembered in localStorage). */
+  setMinimapVisible(v) {
+    v = !!v;
+    if (v === this.mmVisible) return;
+    this.mmVisible = v;
+    this.mmEl.classList.toggle('is-off', !v);
+    try { localStorage.setItem(MM_KEY, v ? '1' : '0'); } catch { /* ignore */ }
+    if (v && this.mmLast.ok) { const m = this.mmLast; this.minimap.update(m.x, m.z, m.h, m.others); }
+  }
+
+  toggleMinimap() {
+    this.setMinimapVisible(!this.mmVisible);
+    try { if (this.onMinimapToggle) this.onMinimapToggle(this.mmVisible); } catch { /* ignore */ }
+    this.toast(this.mmVisible ? 'Minimapa zapnuta' : 'Minimapa skryta');
+  }
+
+  /** Resets the session odometer + top speed (called automatically on every onPlay). */
+  resetSession() {
+    this.sess.dist = 0;
+    this.sess.top = 0;
+    this.lastOdo = null;
+    this.lastTop = null;
+  }
+
   // ============================================================== zoom
   _applyZoom() {
     const w = window.innerWidth, hgt = window.innerHeight;
@@ -1421,11 +1780,8 @@ export class UI {
     this.zoom = z;
     this.root.style.setProperty('--z', z.toFixed(3));
     const px = Math.min((window.devicePixelRatio || 1) * z, 2.5);
-    this.speedo.setScale(px);
-    this.speedo.invalidate();
     this.minimap.setScale(px);
-    // resizing clears the canvases – redraw from the last state (matters while paused)
-    this.speedo.update(0, this.speedo.disp);
+    // resizing clears the canvas – redraw from the last state (matters while paused)
     const m = this.mmLast;
     if (m.ok) this.minimap.update(m.x, m.z, m.h, m.others);
   }
@@ -1493,10 +1849,15 @@ export class UI {
 
   _onKey(e) {
     const v = this.view;
-    if (v === 'hud' || v === 'none' || !this.nav[v]) return;
     const k = e.key;
     const t = e.target;
     const typing = t && t.tagName === 'INPUT' && t.type === 'text';
+    if (v === 'hud' && this.minimapKey && !typing && !this.chatOpen && !e.repeat && (k === 'm' || k === 'M') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      this.toggleMinimap();
+      return;
+    }
+    if (v === 'hud' || v === 'none' || !this.nav[v]) return;
+    if (this.busy) { if (!typing) { e.preventDefault(); e.stopImmediatePropagation(); } return; }
     if (typing && !['ArrowUp', 'ArrowDown', 'Escape', 'Enter', 'Tab'].includes(k)) return;
     if (e.repeat && (k === 'Enter' || k === ' ')) { e.preventDefault(); return; }
     let handled = true;
@@ -1541,7 +1902,7 @@ export class UI {
     const loop = () => {
       requestAnimationFrame(loop);
       const v = this.view;
-      if (v === 'hud' || v === 'none') return;
+      if (v === 'hud' || v === 'none' || this.busy) return;
       const pads = navigator.getGamepads();
       let gp = null;
       for (let i = 0; i < pads.length; i++) if (pads[i] && pads[i].connected) { gp = pads[i]; break; }
@@ -1628,6 +1989,8 @@ export class UI {
 
   // ============================================================== public API
   showMain() {
+    // back in the menu while the loading screen is up (e.g. load/connect failed) → reveal it
+    if (this.loadEl.classList.contains('is-on')) this.fadeIn();
     this.view = 'main';
     this.busyMap = null;
     this.nameInput.value = this.name;
@@ -1669,8 +2032,10 @@ export class UI {
     this.hMap.style.display = m ? '' : 'none';
     if (m) this.hMap.style.setProperty('--mapc', m.thumbColor || '#ffc93c');
     this.hudTextTimer = HUD_TEXT_INTERVAL;
+    this.chipTimer = HUD_CHIP_INTERVAL;
     this.lastCam = null;
     this.lastPlayers = -1;
+    this.spdShown = -1;
     this._apply();
   }
 
@@ -1714,20 +2079,36 @@ export class UI {
     this.minimap.setRoads(minimap);
   }
 
-  /** Per frame while driving. extra = { fps, cameraName, autoShift, players, mapPos:{x,z,heading}, others:[{x,z}] } */
+  /**
+   * Per frame while driving.
+   * extra = { fps, cameraName, autoShift, players, mapPos:{x,z,heading}, others:[{x,z}],
+   *           distanceKm, topSpeedKmh }   (distance/top speed are tracked here if not given)
+   */
   updateHud(dt, vehicle, extra) {
     if (this.view !== 'hud' && this.view !== 'pause') return;
     if (!vehicle) return;
     const ex = extra || {};
     const spec = vehicle.spec;
-    if (spec && spec.id !== this.lastSpecId) {
-      this.lastSpecId = spec.id;
-      const e = spec.engine || {};
-      this.speedo.setEngine(e.idleRpm || 800, e.redline || 7000, e.maxRpm || (e.redline || 7000) * 1.06);
+    if (spec && spec.id !== this.lastSpecId) { this.lastSpecId = spec.id; this._setEngine(spec); }
+    const kmh = Math.abs(vehicle.speed || 0) * 3.6;
+    const driving = this.view === 'hud';
+    if (driving && dt > 0 && dt < 0.5) {
+      this.sess.dist += (kmh / 3600) * dt;
+      if (kmh > this.sess.top) this.sess.top = kmh;
     }
-    const shift = this.speedo.update(dt, vehicle.rpm || 0);
 
-    // minimap
+    // rpm strip: smoothed, quantised to segments, DOM touched only when the lit count changes
+    const E = this.engine;
+    this.rpmDisp += ((vehicle.rpm || 0) - this.rpmDisp) * Math.min(1, dt * 18);
+    const shift = this.rpmDisp >= E.redline * 0.965 && (vehicle.gear | 0) > 0;
+    const lit = clamp(Math.round((this.rpmDisp / E.max) * RPM_SEGS), 0, RPM_SEGS);
+    if (lit !== this.rpmLit) {
+      this.rpmLit = lit;
+      this.hRpm.style.clipPath = `inset(0 ${(100 - (lit / RPM_SEGS) * 100).toFixed(2)}% 0 0)`;
+    }
+    if (shift !== this.lastShift) { this.lastShift = shift; this.hSpd.classList.toggle('is-shift', shift); }
+
+    // minimap (skipped while hidden)
     const mp = ex.mapPos;
     let x, z, hd;
     if (mp) { x = mp.x; z = mp.z; hd = mp.heading || 0; }
@@ -1741,9 +2122,9 @@ export class UI {
       } else hd = 0;
     }
     if (x !== undefined) {
-      this.minimap.update(x, z, hd, ex.others);
       const m = this.mmLast;
       m.ok = true; m.x = x; m.z = z; m.h = hd; m.others = ex.others;
+      if (this.mmVisible) this.minimap.update(x, z, hd, ex.others);
     }
 
     // camera name toast
@@ -1753,26 +2134,48 @@ export class UI {
     }
     if (this.camTimer > 0) { this.camTimer -= dt; if (this.camTimer <= 0) this.hCam.classList.remove('is-on'); }
 
-    // text at ~20 Hz
+    // speed + gear at ~15 Hz; the number is smoothed and only moves by whole km/h
+    this.spdSmooth += (kmh - this.spdSmooth) * Math.min(1, dt * 12);
     this.hudTextTimer += dt;
     if (this.hudTextTimer >= HUD_TEXT_INTERVAL) {
       this.hudTextTimer = 0;
-      this.sSpeed.set(Math.round(Math.abs(vehicle.speed || 0) * 3.6));
+      let v = Math.round(this.spdSmooth);
+      if (kmh < 0.6) v = 0;
+      if (Math.abs(v - this.spdShown) >= 1) { this.spdShown = v; this.sSpeed.set(v); }
       const g = vehicle.gear | 0;
       this.sGear.set(g < 0 ? 'R' : g === 0 ? 'N' : g);
-      if (shift !== this.lastShift) { this.lastShift = shift; this.hGear.classList.toggle('is-shift', shift); }
       const auto = ex.autoShift !== undefined ? !!ex.autoShift : this.local.autoShift;
       if (auto !== this.lastAuto) { this.lastAuto = auto; this.hGearMode.textContent = auto ? 'AUTO' : 'MAN'; }
+      // tiny speed shake (≥ 300 km/h, ~2 px at 400) – one composited transform
+      const sh = driving ? clamp((kmh - 300) / 100, 0, 1.2) : 0;
+      if (sh > 0) {
+        this.shakeT += HUD_TEXT_INTERVAL;
+        const a = sh * sh * 2.2;
+        const t = this.shakeT * 37;
+        this.hSpd.style.transform = `translate3d(${(Math.sin(t) * a).toFixed(2)}px,${(Math.sin(t * 1.7 + 1) * a * 0.7).toFixed(2)}px,0)`;
+        this.shakeOn = true;
+      } else if (this.shakeOn) { this.shakeOn = false; this.hSpd.style.transform = ''; }
+    }
+
+    // chips at 4 Hz
+    this.chipTimer += dt;
+    if (this.chipTimer >= HUD_CHIP_INTERVAL || this.lastOdo === null) {
+      this.chipTimer = 0;
       const pl = this.mode === 'online' && typeof ex.players === 'number' ? ex.players : -1;
       if (pl !== this.lastPlayers) {
         this.lastPlayers = pl;
         this.hPl.classList.toggle('is-on', pl >= 0);
-        if (pl >= 0) { this.hPlNum.textContent = String(pl); this.hPlTxt.textContent = plural(pl, 'hráč online', 'hráči online', 'hráčů online'); }
+        if (pl >= 0) { this.hPlNum.textContent = String(pl); this.hPlTxt.textContent = 'online'; }
       }
+      const km = typeof ex.distanceKm === 'number' ? ex.distanceKm : this.sess.dist;
+      const odo = km < 100 ? fmt1(km) : fmtInt(km);
+      if (odo !== this.lastOdo) { this.lastOdo = odo; this.hOdo.textContent = odo; }
+      const top = Math.round(typeof ex.topSpeedKmh === 'number' ? ex.topSpeedKmh : this.sess.top);
+      if (top !== this.lastTop) { this.lastTop = top; this.hTop.textContent = String(top); }
     }
     if (this.local.showFps && ex.fps) {
       this.fpsTimer += dt;
-      if (this.fpsTimer >= FPS_INTERVAL) { this.fpsTimer = 0; this.sFps.set(Math.round(ex.fps) + ' FPS'); }
+      if (this.fpsTimer >= FPS_INTERVAL) { this.fpsTimer = 0; this.sFps.set(Math.round(ex.fps) + ' fps'); }
     }
   }
 

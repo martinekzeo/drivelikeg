@@ -12,8 +12,14 @@
 //
 // Extra API beyond the contract:
 //   setPaint(hex)            – legacy shortcut for setTune({ ...tune, paint })
-//   mirrors                  – { rear, left, right } mirror-glass meshes (PlaneGeometry, UV 0..1, facing the
-//                              driver; created with the interior → null until setInterior(true) was called)
+//   mirrors                  – { rear, left, right } mirror-glass meshes (own 1×1 PlaneGeometry scaled to the glass,
+//                              facing the driver (+Z), UV 0..1 with u FLIPPED like a mirror, MeshBasicMaterial
+//                              toneMapped:false with a placeholder map → just assign material.map = rt.texture;
+//                              created with the interior → null until setInterior(true) was called)
+//   mirrorCams               – { rear, left, right } virtual cameras for those mirrors in object3D-local space
+//                              ({ position, direction, up, quaternion, fov, aspect, near, far }), see _placeMirrorCams
+//   applyMirrorCamera(name, cam) – puts a PerspectiveCamera at that mirror in world space (allocation-free)
+//   setMirrorUV(name, u0, v0, u1, v1) – map a mirror onto a sub-rect of a shared render target (keeps the flip)
 //   stats()                  – { drawCalls, triangles } of the visible meshes
 //   tune                     – the normalised looks currently shown
 //   lampMaterial uniforms    – lamp channels: 0 head, 1 tail, 2 reverse, 3 amber, 4 third brake light
@@ -22,7 +28,9 @@ import { wheelAnchors } from '../data/cars.js';
 import { buildCar } from './carShapes.js';
 import { buildWheelGeometries } from './wheelKit.js';
 import { buildSpoilerGeometry } from './spoilers.js';
-import { buildInterior, getGaugeTexture, DIALS } from './interior.js';
+import { buildInterior } from './interior.js';
+import { Cluster } from './cluster.js';
+import { ArmRig } from './arms.js';
 import { normalizeLooks } from './looks.js';
 
 const _m = new THREE.Matrix4();
@@ -39,6 +47,8 @@ const _right = new THREE.Vector3();
 const _inv = new THREE.Matrix4();
 const _bw = new THREE.Matrix4();
 const _col = new THREE.Color();
+const _zero = new THREE.Vector3();
+const MIRROR_NAMES = ['rear', 'left', 'right'];
 const X = new THREE.Vector3(1, 0, 0);
 const Y = new THREE.Vector3(0, 1, 0);
 const Z = new THREE.Vector3(0, 0, 1);
@@ -237,6 +247,12 @@ export class CarView {
     this.interior = null;
     this.interiorOn = false;
     this.mirrors = { rear: null, left: null, right: null };
+    this.mirrorCams = { rear: null, left: null, right: null };
+    this.cluster = null;
+    this.arms = null;
+    this.ornament = null;
+    this.cabinPaint = null;
+    this._pend = { lastPos: new THREE.Vector3(), vel: new THREE.Vector3(), acc: new THREE.Vector3(), ax: 0, af: 0, wx: 0, wf: 0, reset: true, warm: 0 };
     this._eye = new THREE.Vector3();
     this._eyeGround = null; // computed lazily (remote cars never need it)
 
@@ -275,7 +291,9 @@ export class CarView {
       }
       this._spoilerId = t.spoiler;
     }
+    if (this.cabinPaint) this.cabinPaint.color.set(t.paint);
     if (this._eyeGround) this._placeEye();
+    if (this.interior) this._placeMirrorCams();
     this._placeSpot();
   }
 
@@ -291,6 +309,7 @@ export class CarView {
 
   _applyHeadlights(on) {
     this.headlightsOn = !!on;
+    if (this.interior) this._applyInteriorNight();
     if (this.ownLight) {
       if (on && !this.spot) {
         const spot = new THREE.SpotLight(0xfff0d8, 220, 90, 0.5, 0.55, 1.25);
@@ -324,6 +343,7 @@ export class CarView {
   }
 
   // ================================================================== cockpit
+  /** Cockpit camera: hide the exterior greenhouse (still casts shadows), show the interior. */
   setInterior(on) {
     on = !!on;
     if (on && !this.interior) this._buildInterior();
@@ -331,6 +351,7 @@ export class CarView {
     if (this.interior) this.interior.visible = on;
     // the greenhouse stays in the shadow pass (roof shade) but is not drawn
     this.glassMesh.material = on ? this._hiddenArr || (this._hiddenArr = this.glassMats.map(() => this.hidden)) : this.glassMats;
+    this._pend.reset = true;
   }
 
   _buildInterior() {
@@ -338,12 +359,14 @@ export class CarView {
     const g = new THREE.Group();
     g.name = 'interior';
     // interior: matte, little env reflection (it sits in the car's shade)
-    this.cabin = new THREE.MeshStandardMaterial({ flatShading: true, vertexColors: true, roughness: 0.88, metalness: 0, envMapIntensity: 0.25 });
-    this._mats.push(this.cabin);
-    const st = new THREE.Mesh(it.static.geometry, it.static.keys.map((k) => (k === 'trim' ? this.cabin : this.mats[k] || this.cabin)));
+    this.cabin = new THREE.MeshStandardMaterial({ flatShading: true, vertexColors: true, roughness: 0.86, metalness: 0, envMapIntensity: 0.25 });
+    this.cabinPaint = new THREE.MeshStandardMaterial({ color: this.tune.paint, flatShading: true, vertexColors: true, roughness: 0.6, metalness: 0, envMapIntensity: 0.3 });
+    this._mats.push(this.cabin, this.cabinPaint);
+    const keyMat = { trim: this.cabin, cpaint: this.cabinPaint, lamp: this.lamp };
+    const st = new THREE.Mesh(it.static.geometry, it.static.keys.map((k) => keyMat[k] || this.cabin));
     st.receiveShadow = true;
     g.add(st);
-    // steering wheel: pivot tilted, inner group spins about local z
+    // steering wheel: pivot tilted, inner mesh spins about local z
     const pivot = new THREE.Group();
     pivot.position.fromArray(it.wheelPos);
     pivot.rotation.x = -it.wheelTilt;
@@ -352,41 +375,31 @@ export class CarView {
     pivot.add(spin);
     g.add(pivot);
     this.steeringWheel = spin;
-    // gauges
-    const gp = new THREE.Group();
-    gp.position.fromArray(it.gauge.pos);
-    gp.rotation.x = -it.gauge.tilt;
-    this.gaugeMat = new THREE.MeshBasicMaterial({ map: getGaugeTexture() });
-    this.needleMat = new THREE.MeshBasicMaterial({ color: 0xff6a1a, side: THREE.DoubleSide });
-    this._mats.push(this.gaugeMat, this.needleMat);
-    const face = new THREE.Mesh(GAUGE_GEO, this.gaugeMat);
-    face.scale.set(it.gauge.w, it.gauge.h, 1);
-    gp.add(face);
-    const bez = new THREE.Mesh(it.gauge.bezels.geometry, [this.cabin]);
-    gp.add(bez);
-    this.needles = DIALS.map(([cx, cy, r]) => {
-      const n = new THREE.Mesh(it.needle, this.needleMat);
-      n.position.set((cx / 512 - 0.5) * it.gauge.w, (0.5 - cy / 192) * it.gauge.h, 0.003);
-      n.scale.setScalar(((r / 192) * it.gauge.h * 0.82) / 0.04);
-      gp.add(n);
-      return n;
-    });
-    this.needles[2].rotation.z = ((135 - 90 * 0.7) * Math.PI) / 180; // fuel: ~70 %
-    g.add(gp);
-    // driver's right hand on the rim (~2 o'clock) + forearm to a fixed elbow
-    this.hand = new THREE.Mesh(it.hand.geometry, [this.cabin]);
-    this.forearm = new THREE.Mesh(it.forearm.geometry, [this.cabin]);
-    this._elbow = new THREE.Vector3().fromArray(it.elbow);
-    this._wrist = new THREE.Vector3();
-    pivot.add(this.hand, this.forearm);
-    this._setHand(0);
-    // mirror glass meshes (UV 0..1, facing the driver) – flat dark reflective now, texturable later
-    this.mirrorMat = new THREE.MeshStandardMaterial({ color: 0x3a4654, metalness: 0.9, roughness: 0.18, envMapIntensity: 1.0 });
-    this._mats.push(this.mirrorMat);
+    // instrument cluster (themed face + dynamic overlay: needles, digital speed, gear, warning lights)
+    this.cluster = new Cluster(this.spec, it.theme.def, it.gauge);
+    g.add(this.cluster.group);
+    this.cluster.setNight(this.headlightsOn);
+    // both arms (one skinned mesh), hands on the rim
+    this.arms = new ArmRig(g, pivot, it.eye, this.cabin);
+    // hanging ornament (pendulum driven by the car's acceleration)
+    this.ornament = null;
+    if (it.ornament) {
+      this.ornament = new THREE.Mesh(it.ornament.geometry, [this.cabin]);
+      this.ornament.position.fromArray(it.hang);
+      this.ornament.rotation.order = 'ZXY';
+      g.add(this.ornament);
+    }
+    // mirror glass: own plane + MeshBasicMaterial each; u flipped like a mirror (see mirrorCams)
     const mk = (r, sx) => {
-      const m = new THREE.Mesh(MIRROR_GEO, this.mirrorMat);
-      m.position.set(r.pos[0] * sx, r.pos[1], r.pos[2]);
+      const geo = new THREE.PlaneGeometry(1, 1);
+      const uv = geo.attributes.uv;
+      for (let i = 0; i < uv.count; i++) uv.setX(i, 1 - uv.getX(i));
+      const mat = new THREE.MeshBasicMaterial({ map: getMirrorPlaceholder(), toneMapped: false });
+      this._mats.push(mat);
+      const m = new THREE.Mesh(geo, mat);
+      m.position.set(r.pos[0] * sx, r.pos[1], r.pos[2] + 0.001);
       m.scale.set(r.w, r.h, 1);
+      m.userData.glass = { pos: [r.pos[0] * sx, r.pos[1], r.pos[2] + 0.001], w: r.w, h: r.h };
       g.add(m);
       return m;
     };
@@ -400,21 +413,96 @@ export class CarView {
     this.interior = g;
     this.body.add(g);
     this._placeEye();
+    this._placeMirrorCams();
+    this._applyInteriorNight();
   }
 
-  /** Grip angle on the rim follows the wheel, clamped so the hand stays on the right half. */
-  _setHand(wheelRot) {
-    const th = Math.max(-0.7, Math.min(1.6, 0.35 + wheelRot)); // ~2 o'clock at rest
-    const R = 0.175;
-    this.hand.position.set(Math.cos(th) * R, Math.sin(th) * R, 0);
-    this.hand.rotation.z = th;
-    // wrist point in the pivot frame (hand-local (0.03, -0.02, 0.075))
-    this._wrist.set(0.03, -0.02, 0.075).applyEuler(this.hand.rotation).add(this.hand.position);
-    _p.subVectors(this._elbow, this._wrist);
-    const len = _p.length();
-    this.forearm.position.copy(this._wrist);
-    this.forearm.quaternion.setFromUnitVectors(Z, _p.multiplyScalar(1 / len));
-    this.forearm.scale.set(1, 1, len);
+  /** Night: cluster glow + dim the placeholder mirror image (a real reflection map is left alone). */
+  _applyInteriorNight() {
+    const night = this.headlightsOn;
+    if (this.cluster) this.cluster.setNight(night);
+    for (const k of MIRROR_NAMES) {
+      const m = this.mirrors[k];
+      if (m && m.material.map === mirrorPlaceholder) m.material.color.setScalar(night ? 0.12 : 1);
+    }
+  }
+
+  /**
+   * Virtual cameras for real mirror reflections (object3D local space = car body space: CoM origin, -Z forward).
+   * Each: { position, direction, up, quaternion (camera orientation, looks along -Z), fov (vertical, deg), aspect, near, far }.
+   * rear: from the rear-view mirror looking back (near plane clips the own car); left/right: from the door mirror glass
+   * looking back and slightly outwards (the own flank shows at the inner edge, like a real mirror).
+   */
+  _placeMirrorCams() {
+    const yOff = -this.spec.dims.cgHeight + this.tune.rideHeight;
+    const zR = this.car.ctx.zR;
+    for (const k of MIRROR_NAMES) {
+      const m = this.mirrors[k];
+      if (!m) { this.mirrorCams[k] = null; continue; }
+      const gl = m.userData.glass;
+      let c = this.mirrorCams[k];
+      if (!c) {
+        c = this.mirrorCams[k] = { position: new THREE.Vector3(), direction: new THREE.Vector3(), up: new THREE.Vector3(0, 1, 0),
+          quaternion: new THREE.Quaternion(), fov: 22, aspect: 1, near: 0.25, far: 400 };
+      }
+      c.position.set(gl.pos[0], gl.pos[1] + yOff, gl.pos[2]);
+      c.aspect = gl.w / gl.h;
+      if (k === 'rear') { c.direction.set(0, -0.05, 1).normalize(); c.fov = 13; c.near = Math.max(0.3, zR - gl.pos[2] + 0.1); }
+      else { c.direction.set(k === 'left' ? -0.13 : 0.13, -0.035, 1).normalize(); c.fov = 22; c.near = 0.25; }
+      _m.lookAt(_zero, c.direction, c.up);
+      c.quaternion.setFromRotationMatrix(_m);
+    }
+  }
+
+  /**
+   * Put a PerspectiveCamera at mirror `name` ('rear'|'left'|'right') in world space (uses object3D.matrixWorld,
+   * i.e. the pose of the last update()). Returns false if that mirror doesn't exist.
+   */
+  applyMirrorCamera(name, camera) {
+    const c = this.mirrorCams[name];
+    if (!c) return false;
+    const o = this.object3D;
+    camera.position.copy(c.position).applyMatrix4(o.matrixWorld);
+    camera.quaternion.copy(o.quaternion).multiply(c.quaternion);
+    if (camera.fov !== c.fov || camera.aspect !== c.aspect || camera.near !== c.near || camera.far !== c.far) {
+      camera.fov = c.fov; camera.aspect = c.aspect; camera.near = c.near; camera.far = c.far;
+      camera.updateProjectionMatrix();
+    }
+    return true;
+  }
+
+  /** Rewrite one mirror's UVs to a sub-rectangle of its map (e.g. a shared atlas RT); keeps the mirror flip. */
+  setMirrorUV(name, u0, v0, u1, v1) {
+    const m = this.mirrors[name];
+    if (!m) return;
+    const uv = m.geometry.attributes.uv; // PlaneGeometry order: TL, TR, BL, BR
+    uv.setXY(0, u1, v1); uv.setXY(1, u0, v1); uv.setXY(2, u1, v0); uv.setXY(3, u0, v0);
+    uv.needsUpdate = true;
+  }
+
+  /** Damped pendulum for the hanging ornament, driven by the body-frame acceleration (+ gravity on slopes). */
+  _updateOrnament(dt) {
+    const P = this._pend, o = this.object3D;
+    if (!this.ornament || dt <= 0) return;
+    if (P.reset || P.lastPos.distanceToSquared(o.position) > 25) {
+      P.lastPos.copy(o.position); P.vel.set(0, 0, 0); P.acc.set(0, 0, 0); P.reset = false; P.warm = 2;
+      return;
+    }
+    _p.subVectors(o.position, P.lastPos).divideScalar(dt);
+    P.lastPos.copy(o.position);
+    if (P.warm > 0) { P.warm--; P.vel.copy(_p); return; }
+    _n.subVectors(_p, P.vel).divideScalar(dt);
+    P.vel.copy(_p);
+    P.acc.lerp(_n, 1 - Math.exp(-dt * 14));
+    _q.copy(o.quaternion).invert();
+    _c.set(0, -9.81, 0).sub(P.acc).applyQuaternion(_q); // effective gravity in body space
+    const tx = Math.atan2(_c.x, -_c.y), tf = Math.atan2(-_c.z, -_c.y);
+    const k = 70, damp = 3.2;
+    P.wx += (k * (Math.max(-1, Math.min(1, tx)) - P.ax) - damp * P.wx) * dt;
+    P.wf += (k * (Math.max(-1, Math.min(1, tf)) - P.af) - damp * P.wf) * dt;
+    P.ax += P.wx * dt; P.af += P.wf * dt;
+    this.ornament.rotation.z = P.ax;
+    this.ornament.rotation.x = P.af;
   }
 
   /** Body-space driver eye (left-hand drive), follows the ride height. */
@@ -464,13 +552,9 @@ export class CarView {
       if (sa == null && vehicle.wheels) sa = ((vehicle.wheels[0].steer || 0) + (vehicle.wheels[1].steer || 0)) / 2;
       const a = Math.max(-STEER_MAX, Math.min(STEER_MAX, (sa || 0) * STEER_RATIO));
       this.steeringWheel.rotation.z = -a;
-      this._setHand(-a);
-      const spec = this.spec;
-      const rpm = vehicle.rpm || spec.engine.idleRpm;
-      const tR = Math.min(1, rpm / 8000);
-      const tS = Math.min(1, Math.abs(vehicle.speed || 0) * 3.6 / 280);
-      this.needles[0].rotation.z = ((225 - 270 * tR) * Math.PI) / 180;
-      this.needles[1].rotation.z = ((225 - 270 * tS) * Math.PI) / 180;
+      this.arms.update(Math.min(dt, 0.1), -a);
+      this.cluster.update(vehicle);
+      this._updateOrnament(dt);
     }
   }
 
@@ -566,6 +650,8 @@ export class CarView {
   dispose() {
     if (this.spot) { this.spot.dispose(); this.object3D.remove(this.spot, this.spot.target); }
     for (const im of [this.wheelSpin, this.wheelBrake]) im.dispose();
+    if (this.cluster) this.cluster.dispose();
+    if (this.mirrors) for (const k of MIRROR_NAMES) if (this.mirrors[k]) this.mirrors[k].geometry.dispose();
     for (const m of this._mats) m.dispose();
     this._mats.length = 0;
     this.object3D.clear();
@@ -574,5 +660,19 @@ export class CarView {
 }
 
 const BLOB_GEO = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
-const GAUGE_GEO = new THREE.PlaneGeometry(1, 1);
-const MIRROR_GEO = new THREE.PlaneGeometry(1, 1);
+
+// placeholder "reflection" until a real mirror render target is assigned (sky / horizon / road with a lane line)
+let mirrorPlaceholder = null;
+function getMirrorPlaceholder() {
+  if (mirrorPlaceholder) return mirrorPlaceholder;
+  const c = document.createElement('canvas');
+  c.width = 64; c.height = 32;
+  const g = c.getContext('2d');
+  const grd = g.createLinearGradient(0, 0, 0, 32);
+  grd.addColorStop(0, '#8fa9c4'); grd.addColorStop(0.48, '#c9d4dc'); grd.addColorStop(0.5, '#5d6168'); grd.addColorStop(1, '#3d4047');
+  g.fillStyle = grd; g.fillRect(0, 0, 64, 32);
+  g.fillStyle = '#d8d8d0'; g.beginPath(); g.moveTo(30, 16); g.lineTo(34, 16); g.lineTo(44, 32); g.lineTo(38, 32); g.closePath(); g.fill();
+  mirrorPlaceholder = new THREE.CanvasTexture(c);
+  mirrorPlaceholder.colorSpace = THREE.SRGBColorSpace;
+  return mirrorPlaceholder;
+}

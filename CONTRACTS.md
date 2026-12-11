@@ -210,3 +210,38 @@ tónování, výška, odklon) and *Výkon* (motor, hmotnost, pneumatiky, podvoze
 **Controls**, **HUD** (speed, gear, tacho, minimap with other players, player count, chat box bottom-left, Tab player list).
 Visual style per STYLE.md translated to UI: chunky, friendly, flat colours, angular/faceted shapes (clip-path polygons),
 bold rounded-italic type, playful accent colours – NOT dark glassmorphism. Must leave the 3D showroom car visible.
+
+---
+
+## v3 additions (premium feel pass)
+
+### Ownership changes
+| Area | Files | Owner |
+|---|---|---|
+| Camera feel, post-processing, speed feel, near-miss feel, real mirrors | `src/camera/**`, `src/render/**`, `src/fx/speedFx.js`, `tools/feellab.*` | agent FEEL |
+
+### Rolling start + countdown (lead wires it in main.js)
+- Every spawn is a **rolling start**: the car moves along its lane "on rails" at `startSpeed` (~110 km/h, matching
+  the lane's traffic speed) while the UI counts down **3 · 2 · 1 · JEĎ!** (input disabled). At GO the player gets control
+  with the car already moving: `vehicle.reset(position, heading, speed /*m/s*/)` – PHYS: optional 3rd arg sets forward
+  velocity, wheel spin and a sensible gear/rpm.
+- UI: `ui.countdown(seconds = 3) → Promise` resolved at GO (shows big animated numbers + "JEĎ!"), plays countdown beeps
+  via `audio.countdownBeep(final: bool)` (AUDIO) if available.
+
+### Camera
+- Default camera = **cockpit** (first person). The chosen camera is remembered in `settings.camera`.
+- `CameraRig` (FEEL) gets `update(dt, pose, vehicle, lookBack, feel)` where `feel` = `{ passBy, passByCount }` from
+  `traffic.nearby()` so passing cars can be felt (micro shake, FOV kick, whoosh streaks).
+
+### Post-processing – `src/render/post.js` (FEEL)
+```js
+const post = new Post(renderer, settings)   // single combined full-screen pass at most (quality dependent, off on 'low')
+post.setSize(w, h, pixelRatio)
+post.render(scene, camera, dt, { speed /*m/s*/, nearMiss /*0..1 impulse*/, tunnel /*0..1*/, isNight })
+```
+Replaces `renderer.render` in main. Effects: speed lines / radial streaks at the screen edges above ~150 km/h,
+subtle vignette, gentle colour grade, optional cheap bloom for night lights; must stay ≤ ~2 ms GPU on an M3 at 'medium'.
+
+### Mirrors – `src/render/mirrors.js` (FEEL)
+`new Mirrors(renderer, settings)`, `attach(carView)` (uses `carView.mirrors = { rear, left, right }`),
+`update(scene, carPose)` renders a low-res rear view into the mirror glass (cockpit only, every other frame, ≤ 1 small RT).
