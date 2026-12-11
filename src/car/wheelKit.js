@@ -1,125 +1,219 @@
-// Wheel geometry shared by all four wheels of a car (rendered as InstancedMeshes).
+// Low-poly wheels: faceted tyre (10–14 sides), per-style rims, brake disc + caliper.
 // Local frame: axle along X, outer face towards +X, centre at the origin.
-//   spin  geometry: groups [tyre, rim]       – rotates with the wheel
-//   brake geometry: groups [disc, caliper]   – steers but does not spin
-import * as THREE from 'three';
-import { MeshBuilder } from './geomKit.js';
+//   spin  geometry: buckets [trim (tyre, lug nuts – vertex coloured), rim (tinted by rim colour)]
+//   brake geometry: bucket  [trim]  (backplate, disc, caliper – steers but does not spin)
+// Geometries are cached per (radius, width, rimStyle, quality, caliper colour) and shared.
+import { FlatBuilder, prism, ngon, chamferRect, lerp } from './geomKit.js';
+import { K } from './carShapes.js';
 
-const RIMS = {
-  hatch: { spokes: 6, split: 0.16, spokeW: 0.022, rimK: 0.68, color: 0xc9ccd1, caliper: 0xd3121b, rough: 0.28 },
-  coupe: { spokes: 10, split: 0, spokeW: 0.017, rimK: 0.70, color: 0x2a2d31, caliper: 0xf2b705, rough: 0.35 },
-  muscle: { spokes: 5, split: 0, spokeW: 0.05, rimK: 0.66, color: 0xe2e4e8, caliper: 0x1c1c1f, rough: 0.12 },
-  rally: { spokes: 6, split: 0, spokeW: 0.032, rimK: 0.60, color: 0xd9d6cc, caliper: 0xd3121b, rough: 0.4 },
-};
-export const rimStyle = (style) => RIMS[style] || RIMS.hatch;
+const X = [1, 0, 0];
+const cache = new Map();
 
-const rotToX = new THREE.Matrix4().makeRotationZ(-Math.PI / 2); // lathe axis Y → X
-const extToX = new THREE.Matrix4().makeRotationY(Math.PI / 2);  // extrude axis Z → X
+const CALIPER = { hatch: [0.8, 0.06, 0.06], coupe: [0.95, 0.7, 0.05], muscle: [0.1, 0.1, 0.11], rally: [0.8, 0.06, 0.06], jdm: [0.95, 0.75, 0.1], super: [0.95, 0.75, 0.1] };
 
-function lathe(mb, key, pts, seg, x = 0) {
-  const g = new THREE.LatheGeometry(pts.map(([r, y]) => new THREE.Vector2(r, y)), seg);
-  mb.addGeometry(key, g, new THREE.Matrix4().makeTranslation(x, 0, 0).multiply(rotToX));
-  g.dispose();
+/** Ring in the wheel plane: annulus between r0 and r1 at axial x (faces +X or -X). */
+function ring(fb, key, n, r0, r1, x, dir, col, phase) {
+  for (let i = 0; i < n; i++) {
+    const a0 = phase + (i / n) * Math.PI * 2, a1 = phase + ((i + 1) / n) * Math.PI * 2;
+    const p = (r, a) => [x, Math.cos(a) * r, Math.sin(a) * r];
+    if (r0 <= 1e-5) fb.triN(key, [x, 0, 0], p(r1, a0), p(r1, a1), [dir, 0, 0], col);
+    else fb.quadN(key, p(r0, a0), p(r1, a0), p(r1, a1), p(r0, a1), [dir, 0, 0], col);
+  }
 }
 
-/** Spoke face: a disc with N windows cut between the spokes, extruded with a bevel. */
-function spokeShape(R, hubR, r) {
-  const shape = new THREE.Shape();
-  shape.absarc(0, 0, R, 0, Math.PI * 2, false);
-  const angles = [];
-  for (let k = 0; k < r.spokes; k++) {
-    const a = (k / r.spokes) * Math.PI * 2 + Math.PI / 2;
-    if (r.split) { angles.push(a - r.split / 2, a + r.split / 2); } else angles.push(a);
-  }
-  const outerR = R * 0.86;
-  const w = r.spokeW / 2;
-  for (let k = 0; k < angles.length; k++) {
-    const a0 = angles[k], a1 = angles[(k + 1) % angles.length] + (k === angles.length - 1 ? Math.PI * 2 : 0);
-    const small = r.split && k % 2 === 0; // gap inside a split pair
-    const inner = small ? R * 0.52 : hubR;
-    // spoke edges are lines parallel to the spoke axis, offset ±w
-    const edgeAng = (a, rad, side) => a + side * Math.asin(Math.min(0.95, w / rad));
-    const s0i = edgeAng(a0, inner, 1), s0o = edgeAng(a0, outerR, 1);
-    const s1i = edgeAng(a1, inner, -1), s1o = edgeAng(a1, outerR, -1);
-    if (s1o - s0o < 0.05 || s1i - s0i < 0.02) continue;
-    const hole = new THREE.Path();
-    hole.moveTo(Math.cos(s0i) * inner, Math.sin(s0i) * inner);
-    hole.lineTo(Math.cos(s0o) * outerR, Math.sin(s0o) * outerR);
-    hole.absarc(0, 0, outerR, s0o, s1o, false);
-    hole.lineTo(Math.cos(s1i) * inner, Math.sin(s1i) * inner);
-    hole.absarc(0, 0, inner, s1i, s0i, true);
-    shape.holes.push(hole);
-  }
-  return shape;
-}
-
-export function buildWheelGeometries(spec, quality = 'medium') {
-  const d = spec.dims;
-  const r = rimStyle(spec.style);
-  const R = d.wheelRadius, hw = d.wheelWidth / 2;
-  const rimR = R * r.rimK;
-  const seg = quality === 'low' ? 20 : quality === 'high' ? 44 : 34;
-  const mb = new MeshBuilder();
-
-  // ---- tyre: CCW cross-section in (r, axial) → outward normals ----
-  const side = R - rimR;
-  const tread = rally(spec) ? 0.012 : 0.007;
-  const tyre = [
-    [rimR + 0.004, -hw * 0.80], [rimR + side * 0.35, -hw * 0.97], [R - side * 0.28, -hw], [R - 0.022, -hw * 0.93],
-    [R - 0.005, -hw * 0.80], [R, -hw * 0.62], [R, -hw * 0.40], [R - tread, -hw * 0.37], [R - tread, -hw * 0.23],
-    [R, -hw * 0.20], [R, hw * 0.20], [R - tread, hw * 0.23], [R - tread, hw * 0.37], [R, hw * 0.40], [R, hw * 0.62],
-    [R - 0.005, hw * 0.80], [R - 0.022, hw * 0.93], [R - side * 0.28, hw], [rimR + side * 0.35, hw * 0.97], [rimR + 0.004, hw * 0.80],
-  ];
-  if (quality === 'low') tyre.splice(6, 8, [R, -hw * 0.3], [R, hw * 0.3]);
-  lathe(mb, 'tyre', tyre, seg);
-
-  // ---- rim: lip (faces outward) + barrel (seen from inside) ----
-  const faceX = hw * 0.42;
-  lathe(mb, 'rim', [
-    [rimR * 1.03, hw * 0.78], [rimR * 1.0, hw * 0.86], [rimR * 0.93, hw * 0.87], [rimR * 0.9, hw * 0.8],
-    [rimR * 0.9, faceX], [rimR * 0.9, -hw * 0.75],
-  ], seg);
-  // spoke face
-  const hubR = rimR * 0.24;
-  const shape = spokeShape(rimR * 0.905, hubR, r);
-  const depth = 0.018;
-  const bev = 0.007;
-  const g = new THREE.ExtrudeGeometry(shape, {
-    depth, bevelEnabled: quality !== 'low', bevelThickness: bev, bevelSize: bev * 0.8,
-    bevelSegments: 2, curveSegments: quality === 'low' ? 4 : 7,
-  });
-  mb.addGeometry('rim', g, new THREE.Matrix4().makeTranslation(faceX - depth - bev, 0, 0).multiply(extToX));
-  g.dispose();
-  // hub cap + lug nuts
-  const cap = new THREE.CylinderGeometry(hubR * 0.62, hubR * 0.75, 0.02, 16);
-  mb.addGeometry('rim', cap, new THREE.Matrix4().makeTranslation(faceX + bev + 0.004, 0, 0).multiply(new THREE.Matrix4().makeRotationZ(-Math.PI / 2)));
-  cap.dispose();
-  if (quality !== 'low') {
-    const nut = new THREE.CylinderGeometry(0.0095, 0.011, 0.016, 6);
-    for (let k = 0; k < 5; k++) {
-      const a = (k / 5) * Math.PI * 2;
-      const m = new THREE.Matrix4().makeTranslation(faceX + bev + 0.002, Math.cos(a) * hubR * 0.8, Math.sin(a) * hubR * 0.8)
-        .multiply(new THREE.Matrix4().makeRotationZ(-Math.PI / 2));
-      mb.addGeometry('rim', nut, m);
+/** Lathe of (r, x) profile points with n facets; each band faces away from `ref` ([r, x]), or towards it. */
+function lathe(fb, key, n, prof, col, phase, ref, toward = false) {
+  for (let k = 0; k < prof.length - 1; k++) {
+    const [r0, x0] = prof[k], [r1, x1] = prof[k + 1];
+    let nr = x1 - x0, nx = -(r1 - r0);
+    const mr = (r0 + r1) / 2 - ref[0], mx = (x0 + x1) / 2 - ref[1];
+    if (nr * mr + nx * mx < 0) { nr = -nr; nx = -nx; }
+    if (toward) { nr = -nr; nx = -nx; }
+    for (let i = 0; i < n; i++) {
+      const a0 = phase + (i / n) * Math.PI * 2, a1 = phase + ((i + 1) / n) * Math.PI * 2;
+      const am = (a0 + a1) / 2;
+      const p = (r, x, a) => [x, Math.cos(a) * r, Math.sin(a) * r];
+      fb.quadN(key, p(r0, x0, a0), p(r0, x0, a1), p(r1, x1, a1), p(r1, x1, a0), [nx, Math.cos(am) * nr, Math.sin(am) * nr], col);
     }
-    nut.dispose();
   }
-
-  // ---- brake: disc + hat (non-spinning group) and caliper ----
-  const bb = new MeshBuilder();
-  const discR = rimR * 0.78, discX = -hw * 0.3, t = 0.013;
-  lathe(bb, 'disc', [
-    [discR * 0.42, -t], [discR, -t], [discR, t], [discR * 0.55, t], [discR * 0.5, t + 0.03], [discR * 0.25, t + 0.03],
-  ], quality === 'low' ? 18 : 28, discX);
-  const cal = new THREE.Shape();
-  const c0 = Math.PI / 2 - 0.42, c1 = Math.PI / 2 + 0.42;
-  cal.absarc(0, 0, discR * 1.07, c0, c1, false);
-  cal.absarc(0, 0, discR * 0.62, c1, c0, true);
-  const cg = new THREE.ExtrudeGeometry(cal, { depth: 0.05, bevelEnabled: true, bevelThickness: 0.008, bevelSize: 0.008, bevelSegments: 1, curveSegments: 6 });
-  bb.addGeometry('caliper', cg, new THREE.Matrix4().makeTranslation(discX - 0.022, 0, 0).multiply(extToX));
-  cg.dispose();
-
-  return { spin: mb.build(), brake: bb.build(), rim: r };
 }
 
-function rally(spec) { return spec.style === 'rally'; }
+/** Spoke: a tapered bar in the wheel plane from radius r0 (angle a0) to r1 (angle a1), axial x0→x1. */
+function spoke(fb, key, r0, a0, x0, r1, a1, x1, w0, w1, t, col) {
+  const p0 = [x0, Math.cos(a0) * r0, Math.sin(a0) * r0];
+  const p1 = [x1, Math.cos(a1) * r1, Math.sin(a1) * r1];
+  const dir = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+  const len = Math.hypot(dir[0], dir[1], dir[2]);
+  const w = [dir[0] / len, dir[1] / len, dir[2] / len];
+  // u = tangential (in the wheel plane, ⟂ to the spoke), v = axial-ish
+  let u = [0, -w[2], w[1]];
+  const ul = Math.hypot(u[1], u[2]) || 1;
+  u = [0, u[1] / ul, u[2] / ul];
+  const v = [w[1] * u[2] - w[2] * u[1], w[2] * u[0] - w[0] * u[2], w[0] * u[1] - w[1] * u[0]];
+  prism(fb, key, { o: p0, u, v, w }, [[-w0 / 2, -t / 2], [w0 / 2, -t / 2], [w0 / 2, t / 2], [-w0 / 2, t / 2]], 0, len,
+    { top: 1, col, ...(w1 !== w0 ? { top: w1 / w0 } : {}) });
+}
+
+function hub(fb, n, r, x0, x1, col) {
+  prism(fb, 'rim', { o: [0, 0, 0], u: [0, 1, 0], v: [0, 0, 1], w: X }, ngon(n, r, Math.PI / n), x0, x1, { top: 0.8, col });
+}
+
+function lugs(fb, n, rr, x, size) {
+  for (let k = 0; k < n; k++) {
+    const a = (k / n) * Math.PI * 2 + 0.3;
+    prism(fb, 'trim', { o: [0, Math.cos(a) * rr, Math.sin(a) * rr], u: [0, 1, 0], v: [0, 0, 1], w: X }, ngon(6, size, 0), x, x + 0.014, { col: K.mid, top: 0.75 });
+  }
+}
+
+// Rim builders: (fb, P) with P = { R, hw, rimR, n, face, lo } → emit into 'rim' (and 'trim')
+const RIMS = [
+  // 0 – Pět paprsků: five wide tapered spokes, slight concave
+  (fb, P) => {
+    const { rimR, face, lo } = P;
+    const hubR = rimR * 0.3;
+    for (let k = 0; k < 5; k++) {
+      const a = (k / 5) * Math.PI * 2 + Math.PI / 2;
+      spoke(fb, 'rim', hubR * 0.8, a, face, rimR * 0.9, a, face - 0.03, rimR * 0.34, rimR * 0.2, 0.035, K.white);
+    }
+    hub(fb, 10, hubR, face - 0.03, face + 0.02, K.white);
+    if (!lo) lugs(fb, 5, hubR * 0.62, face + 0.016, 0.012);
+  },
+  // 1 – Křížové (mesh): 10 crossing thin spokes + polished outer ring
+  (fb, P) => {
+    const { rimR, face, n, lo } = P;
+    const hubR = rimR * 0.26;
+    const m = lo ? 6 : 10;
+    for (let k = 0; k < m; k++) {
+      const a = (k / m) * Math.PI * 2;
+      spoke(fb, 'rim', hubR * 0.9, a, face, rimR * 0.86, a + 0.42, face - 0.02, 0.022, 0.018, 0.02, K.white);
+      spoke(fb, 'rim', hubR * 0.9, a, face - 0.006, rimR * 0.86, a - 0.42, face - 0.026, 0.022, 0.018, 0.02, K.white);
+    }
+    ring(fb, 'rim', n, rimR * 0.84, rimR * 0.92, face - 0.012, 1, K.white, Math.PI / n);
+    hub(fb, 8, hubR, face - 0.03, face + 0.025, K.white);
+    if (!lo) lugs(fb, 5, hubR * 0.6, face + 0.02, 0.011);
+  },
+  // 2 – Hluboká miska: deep polished dish lip + 4 flat spokes set back
+  (fb, P) => {
+    const { rimR, face, n, lo } = P;
+    const deep = face - 0.07;
+    // dish: cone from the lip down to the spoke plane (visible inside)
+    lathe(fb, 'rim', n, [[rimR * 0.94, face + 0.004], [rimR * 0.7, deep]], K.chrome, Math.PI / n, [rimR * 1.2, deep - 0.05]);
+    const hubR = rimR * 0.3;
+    for (let k = 0; k < 4; k++) {
+      const a = (k / 4) * Math.PI * 2 + Math.PI / 4;
+      spoke(fb, 'rim', hubR * 0.8, a, deep, rimR * 0.72, a, deep, rimR * 0.4, rimR * 0.32, 0.03, K.white);
+    }
+    hub(fb, 8, hubR, deep - 0.02, deep + 0.035, K.white);
+    if (!lo) lugs(fb, 4, hubR * 0.6, deep + 0.03, 0.012);
+  },
+  // 3 – Turbína: closed disc with raised angled fan blades
+  (fb, P) => {
+    const { rimR, face, n, lo } = P;
+    ring(fb, 'rim', n, rimR * 0.24, rimR * 0.93, face - 0.03, 1, K.shade, Math.PI / n);
+    const m = lo ? 6 : 10;
+    for (let k = 0; k < m; k++) {
+      const a0 = (k / m) * Math.PI * 2;
+      const a1 = a0 + 0.42;
+      const r0 = rimR * 0.3, r1 = rimR * 0.9;
+      const p = (r, a, x) => [x, Math.cos(a) * r, Math.sin(a) * r];
+      // blade = triangular ridge: base edge on the disc, top edge raised on the leading side
+      const b0 = p(r0, a0, face - 0.03), b1 = p(r1, a1, face - 0.03);
+      const t0 = p(r0, a0 + 0.1, face + 0.006), t1 = p(r1, a1 + 0.05, face + 0.006);
+      const c0 = p(r0, a0 + 0.3, face - 0.03), c1 = p(r1, a1 + 0.28, face - 0.03);
+      fb.quadN('rim', b0, b1, t1, t0, [0.3, Math.cos(a0 - 1.2), Math.sin(a0 - 1.2)], K.white);
+      fb.quadN('rim', t0, t1, c1, c0, [1, Math.cos(a0 + 1.6) * 0.3, Math.sin(a0 + 1.6) * 0.3], K.chrome);
+    }
+    hub(fb, 8, rimR * 0.25, face - 0.035, face + 0.03, K.white);
+    if (!lo) lugs(fb, 5, rimR * 0.15, face + 0.025, 0.01);
+  },
+  // 4 – Vícepaprsek: 12 slim straight spokes
+  (fb, P) => {
+    const { rimR, face, lo } = P;
+    const hubR = rimR * 0.28;
+    const m = lo ? 8 : 12;
+    for (let k = 0; k < m; k++) {
+      const a = (k / m) * Math.PI * 2;
+      spoke(fb, 'rim', hubR * 0.85, a, face, rimR * 0.9, a, face - 0.035, 0.034, 0.024, 0.026, K.white);
+    }
+    hub(fb, 12, hubR, face - 0.03, face + 0.02, K.white);
+    if (!lo) lugs(fb, 5, hubR * 0.6, face + 0.016, 0.011);
+  },
+  // 5 – Rallye 6: chunky flat 6-spoke with a closed centre plate
+  (fb, P) => {
+    const { rimR, face, n, lo } = P;
+    ring(fb, 'rim', n, 0, rimR * 0.46, face - 0.012, 1, K.white, Math.PI / n);
+    for (let k = 0; k < 6; k++) {
+      const a = (k / 6) * Math.PI * 2 + Math.PI / 6;
+      spoke(fb, 'rim', rimR * 0.4, a, face - 0.012, rimR * 0.9, a, face - 0.03, rimR * 0.36, rimR * 0.42, 0.03, K.white);
+    }
+    hub(fb, 6, rimR * 0.2, face - 0.01, face + 0.03, K.white);
+    if (!lo) lugs(fb, 4, rimR * 0.3, face - 0.004, 0.013);
+  },
+  // 6 – Ocelový: steel wheel, flat disc with slots + small hub cap
+  (fb, P) => {
+    const { rimR, face, n } = P;
+    ring(fb, 'rim', n, rimR * 0.22, rimR * 0.93, face - 0.035, 1, K.shade, Math.PI / n);
+    lathe(fb, 'rim', n, [[rimR * 0.93, face - 0.035], [rimR * 0.62, face - 0.01]], K.white, Math.PI / n, [rimR * 0.5, face - 0.1]);
+    ring(fb, 'rim', n, rimR * 0.22, rimR * 0.62, face - 0.01, 1, K.white, Math.PI / n);
+    for (let k = 0; k < 8; k++) {
+      const a = (k / 8) * Math.PI * 2;
+      const f = { o: [face - 0.008, Math.cos(a) * rimR * 0.48, Math.sin(a) * rimR * 0.48], u: [0, -Math.sin(a), Math.cos(a)], v: [0, Math.cos(a), Math.sin(a)], w: X };
+      prism(fb, 'trim', f, chamferRect(0.03, 0.017, 0.008), 0, 0.003, { col: K.black, caps: 'top' });
+    }
+    hub(fb, 8, rimR * 0.22, face - 0.01, face + 0.03, K.chrome);
+  },
+];
+
+export const RIM_COUNT = RIMS.length;
+
+export function buildWheelGeometries(spec, rimStyle = 0, quality = 'medium') {
+  const d = spec.dims;
+  const rs = ((rimStyle | 0) % RIMS.length + RIMS.length) % RIMS.length;
+  const key = `${d.wheelRadius}|${d.wheelWidth}|${rs}|${quality}|${spec.style}`;
+  const hit = cache.get(key);
+  if (hit) return hit;
+  const lo = quality === 'low', hi = quality === 'high';
+  const n = lo ? 10 : hi ? 14 : 12;
+  const R = d.wheelRadius * 1.01, hw = d.wheelWidth / 2 + 0.03; // chunkier than the physics (STYLE: exaggerate)
+  const rimR = R * (spec.style === 'rally' ? 0.64 : spec.style === 'muscle' ? 0.68 : 0.72);
+  const face = hw * 0.55;
+  const ph = Math.PI / n;
+
+  const fb = new FlatBuilder();
+  // ---- tyre: sidewall bulge + flat tread band, all faceted ----
+  const tyreCol = K.black, side = [0.06, 0.062, 0.066];
+  const tc = [(R + rimR) / 2, 0];
+  lathe(fb, 'trim', n, [[rimR * 1.02, hw * 0.86], [R - 0.045, hw], [R - 0.012, hw * 0.94], [R, hw * 0.8]], side, ph, tc);
+  lathe(fb, 'trim', n, [[R, hw * 0.8], [R, -hw * 0.8]], tyreCol, ph, tc);
+  lathe(fb, 'trim', n, [[R, -hw * 0.8], [R - 0.012, -hw * 0.94], [R - 0.045, -hw], [rimR * 1.02, -hw * 0.86]], side, ph, tc);
+  if (spec.style === 'rally' && !lo) {
+    // chunky tread blocks
+    for (let i = 0; i < n; i++) {
+      const a = (i + 0.5) / n * Math.PI * 2 + ph;
+      const f = { o: [0, Math.cos(a) * R, Math.sin(a) * R], u: [1, 0, 0], v: [0, -Math.sin(a), Math.cos(a)], w: [0, Math.cos(a), Math.sin(a)] };
+      prism(fb, 'trim', f, chamferRect(hw * 0.5, 0.05, 0.01), -0.004, 0.012, { col: tyreCol, caps: 'top' });
+    }
+  }
+  // ---- rim: outer lip + barrel ----
+  lathe(fb, 'rim', n, [[rimR * 1.04, hw * 0.84], [rimR * 1.04, face + 0.02], [rimR * 0.95, face + 0.012]], K.white, ph, [rimR * 0.9, 0]);
+  lathe(fb, 'rim', n, [[rimR * 0.94, face], [rimR * 0.94, -hw * 0.7]], [0.45, 0.45, 0.45], ph, [0, 0], true);
+  RIMS[rs](fb, { R, hw, rimR, n, face, lo });
+  const spin = fb.build(['trim', 'rim']);
+
+  // ---- brake: dark backplate, faceted disc, caliper ----
+  const bb = new FlatBuilder();
+  const discR = rimR * 0.82;
+  ring(bb, 'trim', n, 0, rimR * 0.93, -hw * 0.55, 1, [0.02, 0.02, 0.022], ph);
+  ring(bb, 'trim', n, discR * 0.45, discR, -hw * 0.12, 1, [0.36, 0.37, 0.39], ph);
+  lathe(bb, 'trim', n, [[discR, -hw * 0.12], [discR, -hw * 0.3]], [0.3, 0.3, 0.32], ph, [0, -hw * 0.2]);
+  ring(bb, 'trim', n, 0, discR * 0.45, -hw * 0.08, 1, [0.25, 0.25, 0.27], ph);
+  const cc = CALIPER[spec.style] || CALIPER.hatch;
+  const a0 = Math.PI * 0.62, a1 = Math.PI * 0.95;
+  const oc = (a, r) => [Math.cos(a) * r, Math.sin(a) * r];
+  const cpoly = [oc(a0, discR * 0.66), oc(a0, discR * 1.1), oc(a1, discR * 1.1), oc(a1, discR * 0.66)];
+  prism(bb, 'trim', { o: [0, 0, 0], u: [0, 1, 0], v: [0, 0, 1], w: X }, cpoly, -hw * 0.32, -hw * 0.02, { col: cc });
+  const brake = bb.build(['trim']);
+  const out = { spin, brake, tris: fb.triangles() + bb.triangles() };
+  cache.set(key, out);
+  return out;
+}

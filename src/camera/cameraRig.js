@@ -8,11 +8,14 @@ const _desired = new THREE.Vector3();
 const _look = new THREE.Vector3();
 const _off = new THREE.Vector3();
 const _q = new THREE.Quaternion();
+const _qBack = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI);
+const _qCockpitPitch = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -0.1);
 const _sample = { height: 0, normal: new THREE.Vector3(), surface: 'asphalt', grip: 1, rolling: 0 };
 
 const MODES = [
   { id: 'chase', name: 'Kamera: za autem' },
   { id: 'far', name: 'Kamera: daleko' },
+  { id: 'cockpit', name: 'Kamera: kokpit' },
   { id: 'hood', name: 'Kamera: kapota' },
   { id: 'bumper', name: 'Kamera: nárazník' },
 ];
@@ -50,7 +53,7 @@ export class CameraRig {
   /** Showroom camera slowly circling the car. */
   orbit(dt, pose, spec) {
     if (!this.orbitDrag) this.orbitAngle += dt * 0.18;
-    const r = spec.dims.length * 1.35 + 1.2;
+    const r = spec.dims.length * 1.5 + 2.2;
     _desired.set(Math.sin(this.orbitAngle) * r, 1.25, Math.cos(this.orbitAngle) * r).add(pose.position);
     this._clampToGround(_desired, 0.4);
     if (!this.snapped) { this.pos.copy(_desired); this.snapped = true; }
@@ -104,16 +107,24 @@ export class CameraRig {
       this.camera.lookAt(_look);
       this._setFov(60 + Math.min(speed * 3.6, 260) * 0.055, dt, 3);
     } else {
-      // hood / bumper: rigid to the body
-      if (m === 'hood') _off.set(0, d.height - d.cgHeight - 0.22, -d.length * 0.12);
+      // cockpit / hood / bumper: rigid to the body
+      if (m === 'cockpit' && this.carView && this.carView.cockpitEye) {
+        _off.copy(this.carView.cockpitEye);
+        // subtle head movement from lateral/longitudinal g
+        const lg = vehicle.lateralG || 0;
+        _off.x -= Math.max(-0.05, Math.min(0.05, lg * 0.03));
+        _off.y -= 0.04;
+        _off.z -= 0.06;
+      } else if (m === 'hood') _off.set(0, d.height - d.cgHeight - 0.22, -d.length * 0.12);
       else _off.set(0, d.groundClearance + 0.42 - d.cgHeight, (this.carInfo && this.carInfo.zF != null ? this.carInfo.zF : -d.length * 0.5) - 0.05);
       _off.applyQuaternion(pose.quaternion);
       this.camera.position.copy(pose.position).add(_off);
       _q.copy(pose.quaternion);
-      if (lookBack) _q.multiply(new THREE.Quaternion().setFromAxisAngle(UP, Math.PI));
+      if (lookBack) _q.multiply(_qBack);
+      else if (m === 'cockpit') _q.multiply(_qCockpitPitch); // look slightly down: dash + wheel in view
       this.camera.quaternion.copy(_q);
       this._applyShake(speed);
-      this._setFov(68 + Math.min(speed * 3.6, 260) * 0.04, dt, 3);
+      this._setFov((m === 'cockpit' ? 76 : 68) + Math.min(speed * 3.6, 300) * 0.04, dt, 3);
       this.snapped = false; // re-snap chase when switching back
     }
   }

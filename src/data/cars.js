@@ -4,7 +4,7 @@ import * as THREE from 'three';
 // All names are original.
 export const CARS = [
   {
-    id: 'kite', name: 'Kite GTi', tagline: 'Lehký hot-hatch. Přední náhon, hravý na brzdách.',
+    id: 'kite', sound: 'i4turbo', name: 'Kite GTi', tagline: 'Lehký hot-hatch. Přední náhon, hravý na brzdách.',
     drive: 'FWD', style: 'hatch',
     paints: ['#e63946', '#f1f1f1', '#1d3557', '#2a9d8f', '#f4a261', '#111111'],
     mass: 1180, inertiaScale: 1.0,
@@ -21,7 +21,7 @@ export const CARS = [
     steering: { maxAngle: 0.58, highSpeedFactor: 0.35 },
   },
   {
-    id: 'vanta', name: 'Vanta RS', tagline: 'Kupé se zadním náhonem. Přesné, rychlé, nebezpečné.',
+    id: 'vanta', sound: 'i6turbo', name: 'Vanta RS', tagline: 'Kupé se zadním náhonem. Přesné, rychlé, nebezpečné.',
     drive: 'RWD', style: 'coupe',
     paints: ['#101418', '#c1121f', '#e9ecef', '#3a86ff', '#ffbe0b', '#7b2cbf'],
     mass: 1390, inertiaScale: 1.0,
@@ -38,7 +38,7 @@ export const CARS = [
     steering: { maxAngle: 0.55, highSpeedFactor: 0.4 },
   },
   {
-    id: 'brute', name: 'Brute 455', tagline: 'Muscle car. Hodně kouře, málo rozumu.',
+    id: 'brute', sound: 'v8', name: 'Brute 455', tagline: 'Muscle car. Hodně kouře, málo rozumu.',
     drive: 'RWD', style: 'muscle',
     paints: ['#ff7b00', '#0b132b', '#2d6a4f', '#f8f9fa', '#9d0208', '#ffd60a'],
     mass: 1650, inertiaScale: 1.05,
@@ -55,7 +55,7 @@ export const CARS = [
     steering: { maxAngle: 0.54, highSpeedFactor: 0.3 },
   },
   {
-    id: 'dune', name: 'Dune R4', tagline: 'Rallye 4x4. Drží všude, létá přes horizonty.',
+    id: 'dune', sound: 'i4rally', name: 'Dune R4', tagline: 'Rallye 4x4. Drží všude, létá přes horizonty.',
     drive: 'AWD', style: 'rally',
     paints: ['#fefae0', '#0077b6', '#d00000', '#2b2d42', '#80b918', '#fb8500'],
     mass: 1300, inertiaScale: 0.95,
@@ -70,6 +70,40 @@ export const CARS = [
     aero: { cd: 0.4, frontalArea: 2.2, downforce: 0.3 },
     brakes: { maxTorque: 3300, bias: 0.6, handbrakeTorque: 3200 },
     steering: { maxAngle: 0.6, highSpeedFactor: 0.32 },
+  },
+  {
+    id: 'kaze', sound: 'rotary', name: 'Kaze R', tagline: 'Lehké japonské kupé s vysokými otáčkami. Král nočních dálnic.',
+    drive: 'RWD', style: 'jdm',
+    paints: ['#f5f5f0', '#ffd400', '#0a0a0a', '#c8102e', '#3d7dca', '#9ad14b'],
+    mass: 1280, inertiaScale: 0.95,
+    dims: { length: 4.3, width: 1.76, height: 1.23, wheelbase: 2.45, trackFront: 1.5, trackRear: 1.5,
+            wheelRadius: 0.32, wheelWidth: 0.235, cgHeight: 0.45, frontWeight: 0.5, groundClearance: 0.11 },
+    engine: { idleRpm: 1000, redline: 9000, maxRpm: 9200,
+              torqueCurve: [[1000, 160], [3000, 240], [5000, 300], [6500, 312], [7800, 305], [8500, 285], [9000, 255], [9400, 190]],
+              inertia: 0.14, engineBrake: 0.11, launchSlip: 1.35 },
+    gearbox: { ratios: [-3.2, 3.48, 2.2, 1.6, 1.25, 1.0, 0.82], final: 4.1, shiftTime: 0.12, auto: true },
+    suspension: { restLength: 0.32, travel: 0.14, stiffness: [52000, 50000], damping: [4600, 4400], antiRoll: [18000, 12000] },
+    tires: { grip: 1.15, peakSlipAngle: 0.13, peakSlipRatio: 0.1, longitudinal: 1.04, slide: 0.78, falloff: 1.4, loadSensitivity: 0.11, offroad: 0 },
+    aero: { cd: 0.38, frontalArea: 1.95, downforce: 0.6, balance: 0.45 },
+    brakes: { maxTorque: 3200, bias: 0.64, handbrakeTorque: 2600 },
+    steering: { maxAngle: 0.56, highSpeedFactor: 0.38 },
+  },
+  {
+    id: 'aurora', sound: 'v10', name: 'Aurora V10', tagline: 'Supersport s motorem uprostřed. 330 km/h a pořád zrychluje.',
+    drive: 'AWD', style: 'super',
+    paints: ['#7ed321', '#ff6a00', '#111418', '#e8e8e8', '#0057ff', '#ff2d55'],
+    mass: 1520, inertiaScale: 1.0,
+    dims: { length: 4.55, width: 2.0, height: 1.17, wheelbase: 2.65, trackFront: 1.68, trackRear: 1.66,
+            wheelRadius: 0.35, wheelWidth: 0.29, cgHeight: 0.42, frontWeight: 0.42, groundClearance: 0.1 },
+    engine: { idleRpm: 1000, redline: 8500, maxRpm: 8800,
+              torqueCurve: [[1000, 363], [3000, 528], [5000, 616], [6500, 627], [7800, 594], [8500, 528], [8900, 418]],
+              inertia: 0.18, engineBrake: 0.13, launchSlip: 1.3 },
+    gearbox: { ratios: [-3.0, 2.9, 2.15, 1.65, 1.32, 1.08, 0.9, 0.76], final: 3.6, shiftTime: 0.08, auto: true },
+    suspension: { restLength: 0.3, travel: 0.12, stiffness: [70000, 76000], damping: [5800, 6200], antiRoll: [24000, 18000] },
+    tires: { grip: 1.3, peakSlipAngle: 0.11, peakSlipRatio: 0.1, longitudinal: 1.08, slide: 0.76, falloff: 1.5, loadSensitivity: 0.1, offroad: 0 },
+    aero: { cd: 0.4, frontalArea: 1.95, downforce: 1.2, balance: 0.42 },
+    brakes: { maxTorque: 4200, bias: 0.6, handbrakeTorque: 2600 },
+    steering: { maxAngle: 0.52, highSpeedFactor: 0.42 },
   },
 ];
 

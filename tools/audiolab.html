@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>DRIVE LIKE G – audio lab</title>
+  <style>
+    html, body { margin: 0; background: #15171c; color: #e6e6e6; font: 13px/1.45 ui-monospace, Consolas, monospace; }
+    main { padding: 14px 18px; max-width: 1100px; }
+    h1 { font-size: 16px; margin: 0 0 8px; }
+    button { font: inherit; background: #2b3040; color: #fff; border: 1px solid #454c60; border-radius: 4px; padding: 4px 10px; margin: 2px; cursor: pointer; }
+    button.on { background: #c7522a; border-color: #e06a40; }
+    label { margin-right: 14px; }
+    input[type=range] { width: 260px; vertical-align: middle; }
+    .row { margin: 6px 0; }
+    pre { background: #0d0f13; padding: 8px; border-radius: 4px; white-space: pre-wrap; max-height: 55vh; overflow: auto; }
+    canvas { background: #0d0f13; border-radius: 4px; display: block; margin-top: 6px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Audio lab – sample-based engines</h1>
+    <div class="row" id="cars"></div>
+    <div class="row">
+      <button id="sweep">RPM sweep (idle → limiter → overrun)</button>
+      <button id="stop">stop sweep</button>
+      <label><input type="checkbox" id="manual" /> manual</label>
+      <label>rpm <input type="range" id="rpm" min="600" max="9200" value="2000" /> <span id="rpmv"></span></label>
+      <label>throttle <input type="range" id="thr" min="0" max="100" value="0" /></label>
+    </div>
+    <div class="row">
+      <label><input type="checkbox" id="cockpit" /> cockpit</label>
+      <label>tunnel <input type="range" id="tunnel" min="0" max="100" value="0" /></label>
+      <label>squeal <input type="range" id="skid" min="0" max="100" value="0" /></label>
+      <label>speed <input type="range" id="speed" min="0" max="95" value="0" /> m/s</label>
+      <label><input type="checkbox" id="offroad" /> gravel</label>
+      <button id="horn">horn (hold)</button>
+      <button id="impact">impact</button>
+      <button id="pass">pass-by</button>
+      <button id="remote">remote car fly-by</button>
+    </div>
+    <div class="row">
+      <button id="offline">offline analysis (all engines)</button>
+      <span id="status"></span>
+    </div>
+    <canvas id="plot" width="1060" height="220"></canvas>
+    <pre id="out">Click a car, then "RPM sweep". Offline analysis renders every engine through an OfflineAudioContext and reports levels.</pre>
+  </main>
+  <script>
+    window.addEventListener('error', (e) => { document.getElementById('out').textContent += '\nERROR: ' + e.message + ' @' + (e.filename || '') + ':' + e.lineno; });
+    window.addEventListener('unhandledrejection', (e) => { document.getElementById('out').textContent += '\nREJECT: ' + e.reason; });
+  </script>
+  <script type="module" src="./audiolab.js"></script>
+</body>
+</html>

@@ -1,55 +1,72 @@
-// Canvas HUD gauges: tachometer arc and north-up minimap.
-// Both pre-render their static parts to an offscreen canvas once and only blit + draw a few
-// primitives per frame (no allocations, no text rendering per frame).
+// Canvas HUD gauges in the low-poly look: a faceted speedometer (segmented rpm arc on an octagon
+// plate) and a heading-up minimap.
+// Both pre-render their static parts to offscreen canvases and only blit + fill a few small paths
+// per frame. No allocations and no text rendering in update().
 
-const ACCENT = '#ff3b3b';
 const TAU = Math.PI * 2;
+const INK = '#191b38';
+const CREAM = '#fff6e6';
+const YELLOW = '#ffc93c';
+const CORAL = '#ff5c7a';
+const MINT = '#35e0a1';
 
 function makeCanvas(w, h) {
   const c = document.createElement('canvas');
-  c.width = w; c.height = h;
+  c.width = Math.max(1, w); c.height = Math.max(1, h);
   return c;
 }
 
+/** Octagon path (flat top) centred at cx,cy with circumradius r. */
+function octagon(g, cx, cy, r, rot = Math.PI / 8) {
+  g.beginPath();
+  for (let i = 0; i < 8; i++) {
+    const a = rot + (i * TAU) / 8;
+    const x = cx + Math.cos(a) * r, y = cy + Math.sin(a) * r;
+    if (i) g.lineTo(x, y); else g.moveTo(x, y);
+  }
+  g.closePath();
+}
+
 // ---------------------------------------------------------------------------------------------
-// Tachometer: 270° arc, ticks every 1000 rpm, red zone from redline, white fill, shift LEDs.
-export class Tachometer {
-  /**
-   * @param {HTMLCanvasElement} canvas visible canvas (CSS size = size × size)
-   * @param {number} size CSS px
-   */
-  constructor(canvas, size = 300) {
+// Speedometer: 270° arc of flat quad segments, red zone from the redline, shift flash.
+export class Speedo {
+  /** @param {HTMLCanvasElement} canvas  CSS size = size × size */
+  constructor(canvas, size = 250) {
     this.canvas = canvas;
     this.size = size;
     this.ctx = canvas.getContext('2d');
     this.scale = 1;
     this.staticLayer = null;
+    this.segs = 30;
     this.redline = 7000;
-    this.maxRpm = 8000;
+    this.maxRpm = 7600;
     this.scaleMax = 8000;
-    this.disp = 0;          // smoothed displayed rpm
-    this.lastDrawn = -1;
-    this.lastLeds = -1;
-    this.flash = 0;
-    this.a0 = Math.PI * 0.75;          // start angle (bottom-left)
-    this.sweep = Math.PI * 1.5;        // 270°
+    this.disp = 0;
+    this.lastLit = -1;
+    this.lastFlash = -1;
+    this.flashT = 0;
+    this.shift = false;
+    this.a0 = Math.PI * 0.75;
+    this.sweep = Math.PI * 1.5;
+    // segment polygon corners (canvas px, filled by _buildStatic): 8 floats per segment
+    this.poly = new Float32Array(this.segs * 8);
+    this.segRpm = new Float32Array(this.segs);
   }
 
-  /** Call on resize / zoom change with the total pixel scale (dpr × css zoom). */
   setScale(s) {
     s = Math.min(3, Math.max(1, s));
-    if (Math.abs(s - this.scale) < 0.01 && this.staticLayer) return;
-    this.scale = s;
     const px = Math.round(this.size * s);
+    if (Math.abs(s - this.scale) < 0.01 && this.staticLayer && this.canvas.width === px) return;
+    this.scale = s;
     this.canvas.width = px; this.canvas.height = px;
     this._buildStatic();
   }
 
   setEngine(idle, redline, maxRpm) {
     if (redline === this.redline && maxRpm === this.maxRpm && this.staticLayer) return;
-    this.redline = redline;
-    this.maxRpm = maxRpm;
-    this.scaleMax = Math.ceil((maxRpm + 200) / 1000) * 1000;
+    this.redline = redline || 7000;
+    this.maxRpm = maxRpm || this.redline * 1.06;
+    this.scaleMax = Math.ceil((this.maxRpm + 250) / 1000) * 1000;
     this._buildStatic();
   }
 
@@ -62,212 +79,266 @@ export class Tachometer {
     const g = c.getContext('2d');
     g.setTransform(s, 0, 0, s, 0, 0);
     g.clearRect(0, 0, S, S);
-    const cx = S / 2, cy = S / 2 + 6, R = S * 0.4;
-    this.cx = cx; this.cy = cy; this.R = R;
+    const cx = S / 2, cy = S / 2;
+    const R2 = S * 0.43, R1 = S * 0.35;
 
-    // soft dark disc behind the gauge for legibility over bright scenery
-    const bg = g.createRadialGradient(cx, cy, R * 0.2, cx, cy, R * 1.25);
-    bg.addColorStop(0, 'rgba(6,8,12,0.62)');
-    bg.addColorStop(0.75, 'rgba(6,8,12,0.42)');
-    bg.addColorStop(1, 'rgba(6,8,12,0)');
-    g.fillStyle = bg;
-    g.beginPath(); g.arc(cx, cy, R * 1.25, 0, TAU); g.fill();
+    // plate: octagon split into 8 flat-shaded triangles (low-poly facets) + chunky rim
+    const PR = S * 0.495;
+    g.globalAlpha = 0.9;
+    g.fillStyle = '#121430';
+    octagon(g, cx, cy + 4, PR); g.fill(); // extrusion / drop face
+    const shades = ['#272b56', '#23274f', '#1f2248', '#1c1f42', '#1a1d3e', '#1c1f42', '#202449', '#252851'];
+    for (let i = 0; i < 8; i++) {
+      const a = Math.PI / 8 + (i * TAU) / 8, b = a + TAU / 8;
+      g.fillStyle = shades[i];
+      g.beginPath();
+      g.moveTo(cx, cy);
+      g.lineTo(cx + Math.cos(a) * PR, cy + Math.sin(a) * PR);
+      g.lineTo(cx + Math.cos(b) * PR, cy + Math.sin(b) * PR);
+      g.closePath();
+      g.fill();
+    }
+    g.globalAlpha = 1;
+    g.strokeStyle = 'rgba(255,255,255,0.08)';
+    g.lineWidth = 3;
+    octagon(g, cx, cy, PR - 3); g.stroke();
 
-    // track
-    g.lineCap = 'butt';
-    g.strokeStyle = 'rgba(255,255,255,0.10)';
-    g.lineWidth = 12;
-    g.beginPath(); g.arc(cx, cy, R, this.a0, this.a0 + this.sweep); g.stroke();
-    // red zone (outer band)
-    g.strokeStyle = 'rgba(255,59,59,0.85)';
-    g.lineWidth = 4;
-    g.beginPath(); g.arc(cx, cy, R + 11, this._ang(this.redline), this.a0 + this.sweep); g.stroke();
-    g.strokeStyle = 'rgba(255,59,59,0.18)';
-    g.lineWidth = 12;
-    g.beginPath(); g.arc(cx, cy, R, this._ang(this.redline), this.a0 + this.sweep); g.stroke();
+    // segments
+    const N = this.segs, gap = 0.012;
+    const step = this.sweep / N;
+    for (let i = 0; i < N; i++) {
+      const a = this.a0 + i * step + gap, b = this.a0 + (i + 1) * step - gap;
+      const ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b);
+      // outer edge grows slightly toward the top end (chunkier at high rpm)
+      const r2 = R2 + (i / N) * S * 0.025;
+      const o = i * 8;
+      const P = this.poly;
+      P[o] = (cx + ca * R1) * s; P[o + 1] = (cy + sa * R1) * s;
+      P[o + 2] = (cx + ca * r2) * s; P[o + 3] = (cy + sa * r2) * s;
+      P[o + 4] = (cx + cb * r2) * s; P[o + 5] = (cy + sb * r2) * s;
+      P[o + 6] = (cx + cb * R1) * s; P[o + 7] = (cy + sb * R1) * s;
+      this.segRpm[i] = ((i + 0.5) / N) * this.scaleMax;
+      const red = this.segRpm[i] >= this.redline;
+      g.fillStyle = red ? 'rgba(255,92,122,0.42)' : 'rgba(255,255,255,0.11)';
+      g.beginPath();
+      g.moveTo(cx + ca * R1, cy + sa * R1);
+      g.lineTo(cx + ca * r2, cy + sa * r2);
+      g.lineTo(cx + cb * r2, cy + sb * r2);
+      g.lineTo(cx + cb * R1, cy + sb * R1);
+      g.closePath();
+      g.fill();
+    }
 
-    // ticks + numbers
+    // rpm labels (×1000)
     g.textAlign = 'center';
     g.textBaseline = 'middle';
-    g.font = 'italic 800 15px "Avenir Next Condensed", "Bahnschrift", "Helvetica Neue", Arial, sans-serif';
-    for (let r = 0; r <= this.scaleMax; r += 500) {
+    g.font = 'italic 900 13px "Avenir Next", "Segoe UI", system-ui, sans-serif';
+    const every = this.scaleMax > 10000 ? 2000 : 1000;
+    for (let r = 0; r <= this.scaleMax; r += every) {
       const a = this._ang(r);
-      const major = r % 1000 === 0;
-      const ca = Math.cos(a), sa = Math.sin(a);
-      const r0 = R - (major ? 22 : 16), r1 = R - 9;
-      const red = r >= this.redline;
-      g.strokeStyle = red ? ACCENT : major ? 'rgba(255,255,255,0.85)' : 'rgba(255,255,255,0.35)';
-      g.lineWidth = major ? 2.5 : 1.5;
-      g.beginPath(); g.moveTo(cx + ca * r0, cy + sa * r0); g.lineTo(cx + ca * r1, cy + sa * r1); g.stroke();
-      if (major) {
-        const rt = R - 36;
-        g.fillStyle = red ? ACCENT : 'rgba(255,255,255,0.75)';
-        g.fillText(String(r / 1000), cx + ca * rt, cy + sa * rt);
-      }
+      const rt = R1 - 13;
+      g.fillStyle = r >= this.redline ? CORAL : 'rgba(255,246,230,0.55)';
+      g.fillText(String(r / 1000), cx + Math.cos(a) * rt, cy + Math.sin(a) * rt);
     }
     this.staticLayer = c;
-    this.lastDrawn = -1;
+    this.lastLit = -1;
   }
 
-  /** Per frame. rpm = engine rpm. Redraws only when something visibly changed. */
+  /** Per frame. Returns true while the shift light is on. Redraws only on visible change. */
   update(dt, rpm) {
-    if (!this.staticLayer) return;
-    this.disp += (rpm - this.disp) * Math.min(1, dt * 22);
+    if (!this.staticLayer) return false;
+    this.disp += (rpm - this.disp) * Math.min(1, dt * 20);
     const shiftPoint = this.redline * 0.965;
-    // LED count 0..7 from 82 % of redline up to the shift point, all flash beyond it
-    const ledStart = this.redline * 0.8;
-    let leds = this.disp <= ledStart ? 0 : Math.min(7, Math.ceil(((this.disp - ledStart) / (shiftPoint - ledStart)) * 7));
-    if (this.disp >= shiftPoint) {
-      this.flash += dt;
-      leds = (this.flash * 12) % 2 < 1 ? 8 : 9; // 8 = all on, 9 = all off (blink)
-    } else this.flash = 0;
-    if (Math.abs(this.disp - this.lastDrawn) < this.scaleMax * 0.0015 && leds === this.lastLeds) return;
-    this.lastDrawn = this.disp;
-    this.lastLeds = leds;
-
-    const g = this.ctx, s = this.scale, S = this.size;
+    this.shift = this.disp >= shiftPoint;
+    let flash = 0;
+    if (this.shift) { this.flashT += dt; flash = (Math.floor(this.flashT * 12) & 1) + 1; } else this.flashT = 0;
+    let lit = 0;
+    for (let i = 0; i < this.segs; i++) if (this.disp >= this.segRpm[i] - (this.scaleMax / this.segs) * 0.5) lit = i + 1;
+    if (lit === this.lastLit && flash === this.lastFlash) return this.shift;
+    this.lastLit = lit;
+    this.lastFlash = flash;
+    const g = this.ctx;
     g.setTransform(1, 0, 0, 1, 0, 0);
     g.clearRect(0, 0, this.canvas.width, this.canvas.height);
     g.drawImage(this.staticLayer, 0, 0);
-    g.setTransform(s, 0, 0, s, 0, 0);
-    const { cx, cy, R } = this;
-    const a = this._ang(this.disp);
-    const ra = this._ang(this.redline);
-    // fill: white up to redline, accent beyond
-    g.lineCap = 'butt';
-    g.lineWidth = 12;
-    g.strokeStyle = '#ffffff';
-    g.beginPath(); g.arc(cx, cy, R, this.a0, Math.min(a, ra)); g.stroke();
-    if (a > ra) {
-      g.strokeStyle = ACCENT;
-      g.beginPath(); g.arc(cx, cy, R, ra, a); g.stroke();
+    const P = this.poly;
+    const warm = this.redline * 0.72;
+    for (let i = 0; i < lit; i++) {
+      const r = this.segRpm[i];
+      if (flash === 1) g.fillStyle = '#ffffff';
+      else if (flash === 2) g.fillStyle = YELLOW;
+      else g.fillStyle = r >= this.redline ? CORAL : r >= warm ? YELLOW : CREAM;
+      const o = i * 8;
+      g.beginPath();
+      g.moveTo(P[o], P[o + 1]);
+      g.lineTo(P[o + 2], P[o + 3]);
+      g.lineTo(P[o + 4], P[o + 5]);
+      g.lineTo(P[o + 6], P[o + 7]);
+      g.closePath();
+      g.fill();
     }
-    // needle tip: a bright bar crossing the arc
-    const ca = Math.cos(a), sa = Math.sin(a);
-    g.strokeStyle = a > ra ? '#ffffff' : ACCENT;
-    g.lineWidth = 4;
-    g.beginPath(); g.moveTo(cx + ca * (R - 26), cy + sa * (R - 26)); g.lineTo(cx + ca * (R + 9), cy + sa * (R + 9)); g.stroke();
-
-    // shift LEDs (top of the gauge)
-    const n = 7, gap = 15, y = cy - R - 26;
-    const x0 = cx - ((n - 1) * gap) / 2;
-    for (let i = 0; i < n; i++) {
-      let col = 'rgba(255,255,255,0.12)';
-      if (leds === 8) col = ACCENT;
-      else if (leds !== 9 && i < leds) col = i < 3 ? '#3be37a' : i < 5 ? '#ffd23b' : ACCENT;
-      g.fillStyle = col;
-      g.beginPath(); g.arc(x0 + i * gap, y, 4, 0, TAU); g.fill();
-    }
-    void S;
+    return this.shift;
   }
+
+  /** Force a redraw on the next update (after a canvas resize). */
+  invalidate() { this.lastLit = -1; }
 }
 
 // ---------------------------------------------------------------------------------------------
-// Minimap: north-up (world -Z = up). Track path pre-rendered once.
+// Heading-up minimap. Road lines are rendered once at a fixed scale into an offscreen canvas;
+// per frame a rotated crop around the player is blitted, then other players + the player arrow.
 export class Minimap {
-  constructor(canvas, size = 190) {
+  constructor(canvas, size = 210, viewRadiusM = 380) {
     this.canvas = canvas;
     this.size = size;
     this.ctx = canvas.getContext('2d');
     this.scale = 1;
-    this.layer = null;
-    this.points = null;
-    this.k = 1; this.cxW = 0; this.czW = 0;
+    this.cssPpm = (size * 0.5) / viewRadiusM;  // CSS px per metre on screen
+    this.off = null;
+    this.offPpm = 1;
+    this.data = null;
+    this.ox = 0; this.oz = 0;                     // world coords of offscreen pixel (0,0)
+    this.north = this._northSprite();
   }
 
   setScale(s) {
     s = Math.min(3, Math.max(1, s));
-    if (Math.abs(s - this.scale) < 0.01 && this.layer) return;
-    this.scale = s;
     const px = Math.round(this.size * s);
+    if (Math.abs(s - this.scale) < 0.01 && this.canvas.width === px && this.canvas.height === px) return;
+    this.scale = s;
     this.canvas.width = px; this.canvas.height = px;
-    if (this.points) this._build();
+    this.north = this._northSprite();
+    if (this.data) this._buildRoads();
   }
 
-  setTrack(points) {
-    this.points = points && points.length > 1 ? points : null;
-    this._build();
+  /** minimap = { lines: [[{x,z},…],…], bounds: {minX,maxX,minZ,maxZ} } */
+  setRoads(minimap) {
+    this.data = minimap && minimap.lines ? minimap : null;
+    this._buildRoads();
   }
 
-  _build() {
-    const S = this.size, s = this.scale;
-    const c = this.layer || makeCanvas(1, 1);
-    c.width = Math.round(S * s); c.height = Math.round(S * s);
+  _northSprite() {
+    const s = this.scale, S = 18;
+    const c = makeCanvas(Math.round(S * s), Math.round(S * s));
     const g = c.getContext('2d');
     g.setTransform(s, 0, 0, s, 0, 0);
-    g.clearRect(0, 0, S, S);
-    this.layer = c;
-    const pts = this.points;
-    if (!pts) return;
-    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
-    for (const p of pts) {
-      if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
-      if (p.z < minZ) minZ = p.z; if (p.z > maxZ) maxZ = p.z;
-    }
-    this.cxW = (minX + maxX) / 2;
-    this.czW = (minZ + maxZ) / 2;
-    // fit inside the round plate: scale by the farthest point from the centre
-    let maxD = 1;
-    for (const p of pts) maxD = Math.max(maxD, Math.hypot(p.x - this.cxW, p.z - this.czW));
-    this.k = (S / 2 - 16) / maxD;
-    const path = () => {
-      g.beginPath();
-      for (let i = 0; i < pts.length; i++) {
-        const x = this.mx(pts[i].x), y = this.my(pts[i].z);
-        if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
-      }
-      g.closePath();
-    };
-    g.lineJoin = 'round';
-    g.lineCap = 'round';
-    path(); g.strokeStyle = 'rgba(0,0,0,0.55)'; g.lineWidth = 11; g.stroke();
-    path(); g.strokeStyle = 'rgba(255,255,255,0.16)'; g.lineWidth = 8; g.stroke();
-    path(); g.strokeStyle = 'rgba(255,255,255,0.9)'; g.lineWidth = 2.6; g.stroke();
-    // start / finish: short bar perpendicular to the track at point 0
-    const p0 = pts[0], p1 = pts[1];
-    const dx = this.mx(p1.x) - this.mx(p0.x), dy = this.my(p1.z) - this.my(p0.z);
-    const l = Math.hypot(dx, dy) || 1;
-    const nx = -dy / l, ny = dx / l;
-    const x0 = this.mx(p0.x), y0 = this.my(p0.z);
-    g.strokeStyle = ACCENT; g.lineWidth = 3; g.lineCap = 'butt';
-    g.beginPath(); g.moveTo(x0 - nx * 7, y0 - ny * 7); g.lineTo(x0 + nx * 7, y0 + ny * 7); g.stroke();
+    g.fillStyle = YELLOW;
+    octagon(g, S / 2, S / 2, S / 2 - 0.5); g.fill();
+    g.fillStyle = INK;
+    g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.font = 'italic 900 11px "Avenir Next", "Segoe UI", system-ui, sans-serif';
+    g.fillText('S', S / 2, S / 2 + 0.5);
+    return c;
   }
 
-  mx(x) { return this.size / 2 + (x - this.cxW) * this.k; }
-  my(z) { return this.size / 2 + (z - this.czW) * this.k; }
-
-  /** Per frame: car position + quaternion (heading from forward = -Z rotated). */
-  update(position, quaternion) {
-    const g = this.ctx, s = this.scale;
-    g.setTransform(1, 0, 0, 1, 0, 0);
-    g.clearRect(0, 0, this.canvas.width, this.canvas.height);
-    if (this.layer) g.drawImage(this.layer, 0, 0);
-    if (!position) return;
-    // forward vector of the car in world XZ (rotate (0,0,-1) by q)
-    let fx = 0, fz = -1;
-    if (quaternion) {
-      const { x, y, z, w } = quaternion;
-      fx = -2 * (x * z + w * y);
-      fz = -(1 - 2 * (x * x + y * y));
+  _buildRoads() {
+    const d = this.data;
+    if (!d) { this.off = null; return; }
+    let { minX, maxX, minZ, maxZ } = d.bounds || {};
+    if (!isFinite(minX)) {
+      minX = minZ = Infinity; maxX = maxZ = -Infinity;
+      for (const l of d.lines) for (const p of l) {
+        if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
+        if (p.z < minZ) minZ = p.z; if (p.z > maxZ) maxZ = p.z;
+      }
     }
-    const px = Math.min(this.size - 6, Math.max(6, this.mx(position.x)));
-    const py = Math.min(this.size - 6, Math.max(6, this.my(position.z)));
-    const l = Math.hypot(fx, fz) || 1;
-    const ux = fx / l, uy = fz / l; // screen: +x right, +y down (= +Z)
-    g.setTransform(s, 0, 0, s, 0, 0);
-    // halo
-    g.fillStyle = 'rgba(255,59,59,0.25)';
-    g.beginPath(); g.arc(px, py, 9, 0, TAU); g.fill();
-    // heading triangle
-    g.fillStyle = ACCENT;
-    g.strokeStyle = '#fff';
-    g.lineWidth = 1.5;
+    const pad = 60;
+    minX -= pad; minZ -= pad; maxX += pad; maxZ += pad;
+    const ext = Math.max(maxX - minX, maxZ - minZ, 1);
+    const want = this.cssPpm * this.scale;
+    const ppm = Math.min(want, 2048 / ext);
+    this.offPpm = ppm;
+    this.ox = minX; this.oz = minZ;
+    const w = Math.ceil((maxX - minX) * ppm), h = Math.ceil((maxZ - minZ) * ppm);
+    const c = this.off && this.off.width === w && this.off.height === h ? this.off : makeCanvas(w, h);
+    const g = c.getContext('2d');
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.clearRect(0, 0, w, h);
+    const k = ppm / this.cssPpm; // offscreen px per CSS px of the final map
+    g.lineJoin = 'round'; g.lineCap = 'round';
+    const pass = (width, color) => {
+      g.strokeStyle = color; g.lineWidth = width * k;
+      for (const l of d.lines) {
+        if (!l || l.length < 2) continue;
+        g.beginPath();
+        g.moveTo((l[0].x - minX) * ppm, (l[0].z - minZ) * ppm);
+        for (let i = 1; i < l.length; i++) g.lineTo((l[i].x - minX) * ppm, (l[i].z - minZ) * ppm);
+        g.stroke();
+      }
+    };
+    pass(11, 'rgba(10,11,30,0.75)');
+    pass(7, '#d8dcff');
+    pass(1.6, 'rgba(25,27,56,0.55)');
+    this.off = c;
+  }
+
+  /**
+   * @param {number} x,z  player world position   @param {number} heading  (0 = facing -Z)
+   * @param {Array<{x,z}>} others
+   */
+  update(x, z, heading, others) {
+    const g = this.ctx;
+    const W = this.canvas.width, s = this.scale;
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.clearRect(0, 0, W, W);
+    const cx = W * 0.5, cy = W * 0.6;
+    const ch = Math.cos(heading), sh = Math.sin(heading);
+    const ppmScreen = this.cssPpm * s; // canvas px per metre
+    if (this.off) {
+      const k = ppmScreen / this.offPpm;
+      const px = (x - this.ox) * this.offPpm, pz = (z - this.oz) * this.offPpm;
+      const half = Math.ceil((W * 0.75) / k); // crop half-size (offscreen px) covering the rotated view
+      let sx = Math.floor(px - half), sy = Math.floor(pz - half);
+      let sw = half * 2, sh2 = half * 2;
+      // clamp crop to the offscreen canvas
+      if (sx < 0) { sw += sx; sx = 0; }
+      if (sy < 0) { sh2 += sy; sy = 0; }
+      if (sx + sw > this.off.width) sw = this.off.width - sx;
+      if (sy + sh2 > this.off.height) sh2 = this.off.height - sy;
+      if (sw > 0 && sh2 > 0) {
+        g.setTransform(ch * k, sh * k, -sh * k, ch * k, cx, cy);
+        g.drawImage(this.off, sx, sy, sw, sh2, sx - px, sy - pz, sw, sh2);
+      }
+      g.setTransform(1, 0, 0, 1, 0, 0);
+    }
+    // other players (diamonds), clamped to the edge
+    const rMax = W * 0.44;
+    if (others) {
+      g.lineWidth = 2 * s;
+      g.strokeStyle = INK;
+      g.fillStyle = MINT;
+      const d = 5.5 * s;
+      for (let i = 0; i < others.length; i++) {
+        const o = others[i];
+        const dx = o.x - x, dz = o.z - z;
+        let ex = (dx * ch - dz * sh) * ppmScreen, ey = (dx * sh + dz * ch) * ppmScreen;
+        const ax = ex, ay = ey + (cy - W * 0.5);
+        const len = Math.sqrt(ax * ax + ay * ay);
+        if (len > rMax) { const f = rMax / len; ex = ax * f; ey = ay * f - (cy - W * 0.5); }
+        const X = cx + ex, Y = cy + ey;
+        g.beginPath();
+        g.moveTo(X, Y - d); g.lineTo(X + d, Y); g.lineTo(X, Y + d); g.lineTo(X - d, Y);
+        g.closePath();
+        g.fill(); g.stroke();
+      }
+    }
+    // player arrow (always pointing up)
+    const a = 9 * s;
+    g.fillStyle = YELLOW;
+    g.strokeStyle = INK;
+    g.lineWidth = 2.5 * s;
+    g.lineJoin = 'miter';
     g.beginPath();
-    g.moveTo(px + ux * 8, py + uy * 8);
-    g.lineTo(px - ux * 5 - uy * 5, py - uy * 5 + ux * 5);
-    g.lineTo(px - ux * 2.5, py - uy * 2.5);
-    g.lineTo(px - ux * 5 + uy * 5, py - uy * 5 - ux * 5);
+    g.moveTo(cx, cy - a * 1.25);
+    g.lineTo(cx + a * 0.85, cy + a * 0.8);
+    g.lineTo(cx, cy + a * 0.35);
+    g.lineTo(cx - a * 0.85, cy + a * 0.8);
     g.closePath();
-    g.fill(); g.stroke();
+    g.stroke(); g.fill();
+    // north marker on the rim (world -Z rotated into screen space)
+    const nr = W * 0.41;
+    const nx = W * 0.5 + sh * nr, ny = W * 0.5 - ch * nr;
+    const ns = this.north.width;
+    g.drawImage(this.north, nx - ns / 2, ny - ns / 2);
   }
 }

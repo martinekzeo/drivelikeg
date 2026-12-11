@@ -1,199 +1,212 @@
-# DRIVE LIKE G – module contracts
+# DRIVE LIKE G – module contracts (v2: highway traffic free-roam, multiplayer, garage)
 
-Browser driving game: Three.js (WebGL2), no physics library, Vite build, deployed to GitHub Pages.
-**Target hardware: MacBook Air M3 base (8 GB, integrated GPU), Chrome, 60 fps at medium quality.**
+Browser game in Chrome: free-roam **highway driving through traffic with friends** (genre: highway
+traffic servers in PC sims) – original maps, original cars. No scoring: free drive + garage & tuning.
+Three.js r187 (WebGL2), plain JS ES modules, Vite, no physics library. Art direction: see **STYLE.md**
+(low-poly, flat shaded). Target: base MacBook Air M3, Chrome, 60 fps at 'medium'.
+Players are school friends on school Wi-Fi → networking is **WebSocket over HTTPS (wss, port 443)**.
 
 ## Global conventions
+- Units: metres, kg, seconds, radians, Newtons. Y up.
+- Car body space: **forward = -Z, right = +X, up = +Y**, origin = centre of mass (CoM).
+- Heading (yaw) 0 = facing world -Z; `quaternion.setFromAxisAngle(Y, heading)`.
+  For a direction vector (dx, dz): `heading = Math.atan2(-dx, -dz)`.
+- Wheel order: `0 FL, 1 FR, 2 RL, 3 RR`.
+- Physics: fixed 120 Hz step, accumulator in `main.js`; rendering interpolates.
+- Only `three` / `three/addons/*` at runtime in the client. Server may use `ws`.
+- `settings.q(low, med, high)` picks a value by quality (`src/core/settings.js`).
+- No per-frame allocations in hot paths. Czech for all player-facing text, English code/comments.
+- **Never edit files you don't own. Never run git.** If you need something from another module, code
+  against this contract and say so in your final report.
 
-- Units: metres, kilograms, seconds, radians, Newtons. Y is up.
-- Car body space: **forward = -Z, right = +X, up = +Y** (same as a Three.js camera). Origin = centre of mass (CoM).
-- Heading (yaw) 0 = facing world -Z. `quaternion.setFromAxisAngle(Y, heading)`.
-- Wheel order everywhere: `0 FL, 1 FR, 2 RL, 3 RR`.
-- Physics runs at a fixed 120 Hz step (`main.js` owns the accumulator). Rendering interpolates.
-- Only `import * as THREE from 'three'` (+ `three/addons/...` if needed). No other runtime deps without asking.
-- Performance budget (whole frame, medium): < 300 draw calls, < 600k triangles, 1 shadow-casting light,
-  no per-frame allocations in hot paths (reuse Vector3/Quaternion scratch objects).
-- `settings` object (see `src/core/settings.js`) is passed in where quality matters:
-  `settings.quality` is `'low' | 'medium' | 'high'`; helper `settings.q(lowVal, medVal, highVal)` picks a value.
-
-## Who owns what
-
+## Ownership
 | Area | Files | Owner |
 |---|---|---|
-| Bootstrap, loop, camera, settings, car data shape | `index.html`, `src/main.js`, `src/core/settings.js`, `src/camera/*`, `src/data/cars.js` (dims/visual fields) | lead |
-| Vehicle physics + input | `src/physics/*`, `src/core/input.js`, `tools/simtest.mjs`, physics fields in `src/data/cars.js` | agent A |
-| World: terrain, track, scenery, sky, lights, lap timer | `src/world/*` | agent B |
-| Car visuals + tyre FX | `src/car/*`, `src/fx/*`, `public/models/*` | agent C |
-| Audio + UI (menu, HUD, minimap, pause) | `src/audio/*`, `src/ui/*` | agent D |
-
-Never edit another owner's files. If you need something from another module, code against this contract and note it in your final report.
+| Bootstrap/loop/camera/settings/car ids+dims/composition | `index.html`, `src/main.js`, `src/core/settings.js`, `src/core/physicsWorld.js`, `src/camera/*`, `src/data/cars.js` (non-physics fields), `CONTRACTS.md`, `STYLE.md` | lead |
+| Vehicle physics, input, tuning maths | `src/physics/*`, `src/core/input.js`, `src/data/tuning.js`, physics fields in `src/data/cars.js`, `tools/simtest.mjs` | agent PHYS |
+| Maps (highways, terrain, city, sky) | `src/maps/**`, `src/world/**` (old circuit code – reuse or delete) | agent MAPS |
+| Traffic | `src/traffic/**` | agent TRAFFIC |
+| Player car visuals, looks options, cockpit, tyre FX | `src/car/**`, `src/fx/**`, `tools/carlab.*` | agent CARS |
+| Multiplayer client + server + deploy files | `src/net/**`, `server/**`, `Dockerfile`, `.dockerignore` | agent NET |
+| Audio | `src/audio/**`, `public/audio/**` | agent AUDIO |
+| UI (menus, garage, HUD, chat, player list) | `src/ui/**`, `tools/uilab.*` | agent UI |
+| Credits | `CREDITS.md` – everyone may **append** their own section | all |
 
 ---
 
-## `src/data/cars.js`
+## Car data – `src/data/cars.js`
+`export const CARS = [spec…]`, `getCar(id)`, `wheelAnchors(spec)` (wheel centres at rest, body
+space: front axle `z = -wheelbase*(1-frontWeight)`, rear `z = +wheelbase*frontWeight`,
+`x = ±track/2`, `y = wheelRadius - cgHeight`).
+Six cars: `kite` (hatch, FWD), `vanta` (coupe, RWD), `brute` (muscle, RWD), `dune` (rally, AWD),
+`kaze` (jdm, RWD), `aurora` (super, mid-engine AWD). Spec fields: `id, name, tagline, drive, style,
+sound ('i4turbo'|'i6turbo'|'v8'|'i4rally'|'rotary'|'v10'), paints[], mass, inertiaScale, dims{…},
+engine{idleRpm, redline, maxRpm, torqueCurve[[rpm,Nm]], inertia, engineBrake, launchSlip},
+gearbox{ratios[R,1..n], final, shiftTime, auto}, suspension{…}, tires{…}, aero{…}, brakes{…},
+steering{maxAngle, highSpeedFactor}`.
 
-`export const CARS = [spec, ...]`. Each `spec`:
-
+## Tune (garage) – `src/data/tuning.js` (PHYS) + `src/car/looks.js` (CARS)
+A **tune** is a plain JSON object, stored per car in localStorage by the lead and sent over the network:
 ```js
 {
-  id, name, tagline, drive: 'FWD'|'RWD'|'AWD', style: 'hatch'|'coupe'|'muscle'|'rally',
-  paints: ['#hex', ...],           // first = default
-  mass,                            // kg
-  inertiaScale,                    // multiplier on box inertia tensor (agent A)
-  dims: { length, width, height, wheelbase, trackFront, trackRear, wheelRadius, wheelWidth,
-          cgHeight /* CoM above ground at rest */, frontWeight /* 0..1 static split */, groundClearance },
-  engine: { idleRpm, redline, maxRpm, torqueCurve: [[rpm, Nm], ...], inertia, engineBrake },
-  gearbox: { ratios: [R, 1st, 2nd, ...], final, shiftTime, auto },
-  suspension: { restLength, travel, stiffness: [front, rear], damping: [front, rear], antiRoll: [front, rear] },
-  tires: { grip, peakSlipAngle, peakSlipRatio, ... },   // agent A defines details
-  aero: { cd, frontalArea, downforce },
-  brakes: { maxTorque, bias, handbrakeTorque },
-  steering: { maxAngle, highSpeedFactor },
+  // looks (visual, CARS renders them; also synced to other players)
+  paint: '#rrggbb', rimStyle: 0, rimColor: '#rrggbb', spoiler: 'none', tint: 0.5 /*0..1 window darkness*/,
+  rideHeight: 0 /* metres, -0.06 .. +0.04, also affects physics */, camber: 0 /* visual deg 0..8 */,
+  // performance (PHYS applies them)
+  engine: 0 /*0..3*/, weight: 0 /*0..2*/, tyres: 0 /*0..2*/, suspension: 0 /*0..2*/, brakes: 0 /*0..2*/,
+  gearing: 0 /* -1..+1 : short (acceleration) .. long (top speed) */,
 }
 ```
+- `src/car/looks.js` (CARS): `export const RIM_STYLES = [{ id: 0, name: 'Pět paprsků' }, …]` (≥ 6),
+  `export const SPOILERS = [{ id: 'none', name: 'Žádný' }, { id: 'lip', … }, { id: 'duck', … },
+  { id: 'wing', … }, { id: 'gt', … }]`, `export const LOOK_LIMITS = { rideHeight: [-0.06, 0.04], camber: [0, 8] }`.
+- `src/data/tuning.js` (PHYS): `export function defaultTune(spec)` (paint = spec.paints[0], rest 0/'none'),
+  `export function applyTune(spec, tune) → new spec` (deep copy; never mutate CARS),
+  `export const PERF_PARTS = { engine: [{ name: 'Sériový' , …}, …], weight: […], tyres: […], suspension: […], brakes: […] }`
+  (Czech names + short descriptions), `export function carStats(spec) → { powerKw, torqueNm, massKg, topSpeedKmh, zeroTo100, grip }`
+  (estimates, fast, for the garage UI bars).
 
-Derived wheel anchor positions (body space, relative to CoM) – use `wheelAnchors(spec)` exported from `cars.js`:
-front axle at `z = -wheelbase*(1-frontWeight)`, rear axle at `z = +wheelbase*frontWeight`, `x = ±track/2`,
-`y = wheelRadius - cgHeight`. This is the **wheel centre at rest** (suspension at static load).
+## Input – `src/core/input.js` (PHYS)
+`new Input(window)`, `update(dt)`, `setSpeed(ms)`, `controls { throttle, brake, steer(-1..1, + right), handbrake, clutch, lookBack }`,
+`consume(action)` one-shots: `'shiftUp','shiftDown','reset','camera','pause','chat','playerList'(held → controls.playerList), 'horn'(held → controls.horn), 'lights'`.
+Keys: WASD/arrows, Space handbrake, E/Q shift, R reset, C camera, B look back, Esc/P pause,
+T or Enter = chat, Tab (held) = player list, H = horn, L = lights.
+`enabled=false` → zero controls. **While the chat input is focused the UI sets `input.enabled = false`** – Input must
+also ignore key events whose target is an `<input>`/`<textarea>`.
 
-## `src/core/input.js` (agent A)
+## Vehicle physics – `src/physics/vehicle.js` (PHYS)
+As v1 (already implemented): `new Vehicle(spec, world)`, `reset(position, heading)`, `step(dt, controls)`,
+`shiftUp()`, `shiftDown()`, state `position, quaternion, velocity, angularVelocity, speed, rpm, gear, throttle,
+brake, steerAngle, autoShift, wheels[ {anchor, offset, contact, contactPoint, contactNormal, spinAngle,
+angularVelocity, steer, load, slipRatio, slipAngle, skid, surface} ], impact{strength,time}`, plus
+`setSpec(spec)` (NEW: swap tuned spec without resetting the pose).
+**The `world` it receives is a `PhysicsWorld` (below), now multi-level aware and with moving obstacles.**
 
+## PhysicsWorld – `src/core/physicsWorld.js` (lead) – what physics calls
 ```js
-export class Input {
-  constructor(target = window)
-  update(dt)               // poll keyboard + Gamepad API, smooth steering
-  controls                 // { throttle 0..1, brake 0..1, steer -1..1 (+1 = right), handbrake 0..1, clutch 0..1 }
-  consume(action)          // one-shot actions → true once: 'shiftUp','shiftDown','reset','camera','pause','lookBack'(held state in controls.lookBack)
-  enabled                  // bool; when false controls are zeroed
-}
+world.sample(x, z, out, yHint = Infinity)
+  // ground under (x,z): the highest drivable surface whose height <= yHint + 1.0
+  // (so a car under a bridge / in a tunnel gets the lower road, a car on the bridge gets the bridge).
+  // out = { height, normal: Vector3, surface: 'asphalt'|'concrete'|'curb'|'grass'|'dirt'|'sand', grip, rolling }
+  // Physics MUST pass the wheel's world y (ray origin) as yHint.
+world.collide(position, radius, out)
+  // horizontal obstacles: static (map walls/barriers/buildings), traffic cars, remote players.
+  // returns null or out = { normal: Vector3 (horizontal, away from obstacle), depth, velocity: Vector3 (obstacle velocity, zero if static), kind: 'static'|'traffic'|'player' }
 ```
-Keyboard: WASD + arrows, Space = handbrake, Shift/Ctrl or E/Q = shift up/down, R reset, C camera, Esc/P pause, B look back.
-Steering smoothing must be speed-aware: call `input.setSpeed(ms)` each frame (main does).
+Physics: treat non-static obstacles as kinematic (infinite mass) → resolve with **relative** velocity.
 
-## `src/physics/vehicle.js` (agent A)
-
+## Maps – `src/maps/` (MAPS)
+`src/maps/index.js`: `export const MAPS = [{ id, name, description, timeOfDay, thumbColor }]` and
+`export async function createMap(id, scene, renderer, settings) → map` (dynamic `import()` per map is fine).
+At least two maps: **`city`** – night city expressway (elevated loop + tunnels + ramps/interchange, skyscrapers with lit
+windows, neon, sodium lamps) and **`coast`** – daytime highway through countryside/coast/mountains (bridges, tunnel, forests,
+sea). Each main loop: **closed loop, 3 lanes per direction, median barrier**, 8–15 km long, plus optional side roads/ramps.
 ```js
-export class Vehicle {
-  constructor(spec, world)
-  reset(position /*Vector3, ground point*/, heading)  // place car resting on ground, zero velocities
-  step(dt, controls)       // one fixed 1/120 s step
-  // read-only state (update in place, never reallocate):
-  position: Vector3        // CoM world
-  quaternion: Quaternion
-  velocity: Vector3        // world m/s
-  angularVelocity: Vector3 // world rad/s
-  speed                    // m/s signed along body forward
-  rpm, gear                // gear: -1 R, 0 N, 1..n
-  throttle, brake, steerAngle /* rad, front wheel average, + = right */
-  autoShift                // bool, toggled by main via settings
-  wheels: [{               // 0 FL,1 FR,2 RL,3 RR
-    anchor: Vector3,       // body space wheel centre AT REST (= wheelAnchors(spec)[i])
-    offset,                // current vertical offset of wheel centre vs rest, metres (+ = compressed / up)
-    contact: bool,
-    contactPoint: Vector3, // world
-    contactNormal: Vector3,
-    spinAngle,             // accumulated rad (for visuals)
-    angularVelocity,       // rad/s
-    steer,                 // rad, this wheel
-    load,                  // N
-    slipRatio, slipAngle,
-    skid,                  // 0..1 how hard the tyre is sliding (fx/audio)
-    surface,               // 'asphalt'|'curb'|'grass'|'dirt'|'sand'
-  }]
-  impact                   // { strength 0..1, time } last collision, for audio/camera shake
-}
+map.id, map.name
+map.sample(x, z, out, yHint)        // see PhysicsWorld (multi-level: bridges, tunnels, interchanges)
+map.collide(position, radius, out)  // static walls/barriers/buildings; must respect position.y (barrier on another level doesn't collide)
+map.spawnPoints                     // [{ position: Vector3 (on road surface), heading }] ≥ 16, spread along the loop, in a lane, correct direction
+map.nearestRoadPose(position)       // { position, heading } – nearest lane centre on a road, heading = legal travel direction of that lane (for reset)
+map.roads                           // [{ id, closed, length, lanesPerDir, laneWidth, traffic: bool, speedLimit /*m/s*/,
+                                    //    poseAt(s, lateral, out /*{position, tangent, heading, up}*/) ,  // s along centreline (wrapped if closed), lateral + = right of +s direction
+                                    //    laneLateral(dir /*+1 forward(+s) | -1 backward*/, laneIndex /*0 = innermost/fast lane*/) }]
+                                    // traffic on dir=+1 lanes drives toward +s, on dir=-1 toward -s (right-hand traffic)
+map.minimap                         // { lines: [[{x,z},…], …], bounds: {minX,maxX,minZ,maxZ} } road centrelines for the HUD map
+map.tunnelFactor(position)          // 0..1 how enclosed the player is (audio reverb); 0 in open air
+map.sun                             // DirectionalLight casting shadows (or null at night if you choose), follows focus in update
+map.isNight                         // bool → headlights on, traffic lights on
+map.update(dt, focusPosition, camera)
+map.dispose()
 ```
 
-## `src/world/world.js` (agent B)
-
+## Traffic – `src/traffic/traffic.js` (TRAFFIC)
 ```js
-export class World {
-  constructor(scene, renderer, settings)
-  async load()                     // build everything; may load textures
-  sample(x, z, out)                // FAST, pure math, no allocation if `out` given.
-                                   // out = { height, normal: Vector3, surface, grip /*mult*/, rolling /*resistance coef*/ }
-  collide(position /*Vector3*/, radius, out) // horizontal collision vs barriers/trees/walls
-                                   // returns null or out = { normal: Vector3 (horizontal, pointing away from obstacle), depth }
-  spawn                            // { position: Vector3 (on ground), heading }
-  track: {
-    points,                        // [{x, z, y}] closed centreline (~2-5 m spacing), for minimap
-    length, width,
-    nearestPose(position)          // { position: Vector3 on ground at centreline, heading } for car reset
-    progress(position)             // 0..1 lap fraction at nearest centreline point
-  }
-  sun                              // THREE.DirectionalLight (shadow caster)
-  setTimeOfDay(name)               // 'day' | 'sunset' | 'night' (optional; at least 'day')
-  update(dt, focusPosition, camera) // move shadow frustum with the car, animate stuff, LOD
-}
+new Traffic(scene, map, settings, { seed })
+traffic.setDensity(0..1)                 // default by quality
+traffic.update(dt, time)                 // `time` = shared clock in seconds (Net.serverTime() online, local clock solo)
+                                          // → every client computes the SAME traffic from (seed, time): deterministic, no network traffic
+traffic.collide(position, radius, out)   // like map.collide + out.velocity, kind 'traffic'; oriented-box vs circle
+traffic.nearby(position, maxDist, outArray) // fills [{ distance, closingSpeed, side(-1 left/+1 right), size }] (audio pass-by whoosh), returns count
+traffic.dispose()
 ```
+Traffic cars are **kinematic** (players bounce off, traffic keeps going). Mix: sedans, hatches, vans, SUVs, box trucks,
+semi trucks, buses; low-poly per STYLE.md, instanced; headlights/taillights emissive, on at night (`map.isNight`).
+Speeds by lane (inner = faster), deterministic lane changes with indicators, no overlaps between traffic cars.
 
-`src/world/lapTimer.js` (agent B):
+## Car visuals – `src/car/carView.js` (CARS)
 ```js
-export class LapTimer {
-  constructor(track, storageKey)
-  reset()
-  update(position, dt)   // returns state object (reused):
-  // { lap, current, last, best, delta /* vs best at same progress, seconds or null */, justFinished: bool, valid: bool }
-}
+new CarView(spec, tune, settings)        // tune = looks part matters (paint, rimStyle, rimColor, spoiler, tint, rideHeight, camber)
+carView.object3D                         // origin = CoM, forward -Z
+carView.setTune(tune)                    // re-apply looks live (garage preview) – cheap for paint/rimColor/tint, rebuild allowed for spoiler/rims
+carView.update(vehicleLike, dt, pose)    // vehicleLike has: wheels[i].offset/steer/spinAngle, brake, gear, speed, steerAngle; pose {position, quaternion}
+carView.setHeadlights(on)                // night: emissive + ONE SpotLight only if `ownLight` (local player); remote cars: emissive + fake light cone
+carView.setInterior(on)                  // cockpit camera: hide exterior shell, show low-poly interior (dashboard, seats, pillars, roof, mirrors)
+                                          // with an ANGULAR (octagonal) steering wheel rotating with steerAngle (× ~12 steering ratio)
+carView.cockpitEye                       // Vector3 body-space driver eye position
+carView.info                             // { zF, zR } bumper z positions (body space)
+carView.dispose()
 ```
-A lap only counts if all checkpoints (sectors) were passed in order (no shortcut).
+`new CarView(spec, tune, settings, { ownLight: true })` for the local player. Six styles: hatch, coupe, muscle, rally, jdm, super.
+`src/fx/tireFx.js`: `new TireFx(scene, settings)`, `update(dt, vehicleLike)`, `clear()`, `dispose()` (one instance can serve
+several cars: call `update` per car each frame).
 
-## `src/car/carView.js` (agent C)
-
+## Multiplayer – `src/net/*` + `server/*` (NET)
+Client `src/net/net.js`:
 ```js
-export class CarView {
-  constructor(spec, paintHex, settings)
-  object3D                 // add to scene; origin = CoM, forward -Z
-  setPaint(hex)
-  update(vehicle, dt, pose) // pose = { position, quaternion } interpolated render pose.
-                            // Use vehicle.wheels[i].offset/steer/spinAngle, vehicle.brake (brake lights),
-                            // vehicle.speed. Body may lean slightly (cosmetic) – physics is the truth.
-  dispose()
-}
+const net = new Net(url)                       // url: from import.meta.env.VITE_SERVER_URL, else same origin (ws/wss by protocol)
+await net.connect({ name, mapId, carId, tune }) // → { id }; rejects with Czech error message
+net.connected, net.id, net.players             // Map(id → { id, name, carId, tune, ping })
+net.serverTime()                               // synced clock (s); before connect = local clock
+net.sendState(vehicle)                         // call every frame; throttles itself to ~20 Hz, compact binary
+net.updateCar(carId, tune)
+net.sendChat(text)
+net.on('join'|'leave'|'car'|'chat'|'disconnect'|'status', fn)
+net.listRooms()                                // → [{ mapId, players }] (HTTP GET /api/rooms)
+net.disconnect()
 ```
+`src/net/remotePlayers.js`: `new RemotePlayers(scene, net, { createCarView: (spec, tune) => CarView, tireFx, settings, camera })`,
+`update(dt)` (snapshot interpolation ~100 ms behind, extrapolate briefly on loss, builds a vehicleLike per player for CarView),
+`collide(position, radius, out)` (kind 'player'), nameplates as a DOM layer projected from 3D (`#ui` sibling, pointer-events none),
+`list()` → [{ id, name, carName, ping }].
+Server `server/index.js` (Node 22, `ws`): rooms per map (max 16), relays states, chat (rate-limited, length-capped),
+time sync (ping/pong), validates input sizes, also **serves the built client from `dist/`** and `/api/rooms`.
+`Dockerfile` (multi-stage: build client with Vite, run server) for deployment on Dokploy behind HTTPS.
 
-## `src/fx/tireFx.js` (agent C)
-
+## Audio – `src/audio/*` (AUDIO)
 ```js
-export class TireFx {
-  constructor(scene, settings)
-  update(dt, vehicle)      // skid marks on asphalt/curb, smoke when skid high, dust on grass/dirt/sand
-  clear()
-  dispose()
-}
+new EngineAudio()
+await audio.start(); audio.setMuted(b); audio.setVolume(v)
+audio.update(dt, vehicle, env)   // env = { tunnel: 0..1, passBy: [{distance, closingSpeed, side, size}], passByCount }
+audio.horn(on)                   // local horn
+audio.createRemoteEngine()       // → { update(dt, vehicleLike, listenerPos, sourcePos), dispose() } positional, cheaper (≤ 4 active)
+audio.setListener(camera)
+audio.stop()
 ```
+**Engine sound must be sample-based from real recordings** (properly licensed: CC0 / CC-BY; credits in CREDITS.md;
+files in `public/audio/`, compressed .ogg/.mp3/.m4a, total ≤ 8 MB). Per `spec.sound` type. Plus tyre squeal, wind,
+pass-by whoosh, tunnel reverb, impacts, horn, gear shift, turbo/blow-off where it fits. UI sounds in `src/audio/uiSounds.js`.
 
-## `src/audio/engineAudio.js` (agent D)
-
+## UI – `src/ui/*` (UI)
 ```js
-export class EngineAudio {
-  constructor()
-  async start()            // call after a user gesture (menu "Drive" click)
-  setMuted(bool); setVolume(0..1)
-  update(dt, vehicle)      // engine (rpm/throttle/load), tyre squeal from wheels[].skid, wind from speed,
-                           // impact thump from vehicle.impact, gear shift blip on gear change
-  stop()
-}
+const ui = new UI(root /*#ui*/, { cars, maps, settings, perfParts, rimStyles, spoilers, lookLimits, carStats, applyTune, defaultTune })
+// callbacks (assign):
+ui.onPlay = ({ mode: 'solo'|'online', mapId, carId, tune, name }) => {}
+ui.onPreview = ({ carId, tune, scene: 'garage'|'menu' }) => {}     // lead updates the showroom car live
+ui.onSaveTune = (carId, tune) => {}
+ui.onResume / onRestart (= respawn) / onQuit (→ main menu) / onSettings(partial) / onChat(text) / onChangeCar (pause → garage while driving)
+// lead calls:
+ui.showMain(); ui.showGarage(); ui.showPause(); ui.hidePause(); ui.showHud(); ui.hideAll()
+ui.setTunes(map carId → tune)             // saved tunes for the garage
+ui.setRooms([{ mapId, players }]) ; ui.setNetStatus({ state: 'offline'|'connecting'|'online'|'error', message })
+ui.updateHud(dt, vehicle, { fps, cameraName, autoShift, players /*count*/, mapPos /*{x,z,heading}*/, others /*[{x,z}]*/ })
+ui.setMinimap(map.minimap)
+ui.addChat({ name, text, system }) ; ui.openChat() ; ui.setPlayerList([{ name, carName, ping }], visible)
+ui.toast(text)
 ```
-Procedurally synthesised (WebAudio oscillators/noise/worklet) or CC0 samples in `public/audio/` – credit in CREDITS.md.
-
-## `src/ui/*` (agent D)
-
-```js
-export class UI {
-  constructor(root /*#ui div*/, { cars, settings })
-  // events (assign callbacks):
-  onStart = (cfg) => {}    // cfg = { carId, paint, timeOfDay }
-  onResume = () => {}
-  onRestart = () => {}
-  onQuit = () => {}        // back to main menu
-  onSettings = (settings) => {}  // quality/volume/autoShift/camera changed
-  onPreviewCar = (carId, paint) => {} // menu browsing → lead swaps the showroom car
-  showMenu(); showPause(); hidePause(); showHud(); hideAll()
-  updateHud(dt, vehicle, lapState, extra) // extra = { fps, cameraName, autoShift }
-  setMinimap(trackPoints)
-  toast(text)
-}
-```
-Styles in `src/ui/ui.css` (imported by ui.js). The UI is an HTML overlay over the canvas.
-Must work with keyboard and mouse, look premium (dark glass, bold italic type, accent colour), Czech UI text.
+Screens: **Main** (Jezdit sám / Hrát s kamarády / Garáž / Nastavení / Ovládání; nickname field remembered),
+**Map select** (cards), **Garage** (car carousel + tabs *Vzhled* (lak: presets + colour picker, kola, barva kol, spoiler,
+tónování, výška, odklon) and *Výkon* (motor, hmotnost, pneumatiky, podvozek, brzdy, převody) with live stat bars from
+`carStats(applyTune(spec,tune))`), **Online** (server status, rooms with player counts, join), **Pause**, **Settings**,
+**Controls**, **HUD** (speed, gear, tacho, minimap with other players, player count, chat box bottom-left, Tab player list).
+Visual style per STYLE.md translated to UI: chunky, friendly, flat colours, angular/faceted shapes (clip-path polygons),
+bold rounded-italic type, playful accent colours – NOT dark glassmorphism. Must leave the 3D showroom car visible.

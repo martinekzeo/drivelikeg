@@ -5,11 +5,18 @@
 //   2. particles  – one InstancedBufferGeometry of camera-facing quads shared by smoke and dust;
 //                   motion is evaluated on the GPU from spawn data, so the CPU only writes a few
 //                   floats per newly emitted particle (no per-frame allocations, no full re-uploads).
+//                   Low-poly look: every puff is a flat-shaded hexagon (6 facets lit from above).
 //
-// Extra API: setLightLevel(v) – scales particle brightness (e.g. 0.25 at night, 1 by day).
+// One instance serves any number of cars: call update(dt, vehicleLike) once per car per frame.
+// Per-wheel ribbon/emitter state is kept per vehicle object (WeakMap); the shared clock advances
+// once per frame (the first call with a new frame's dt), so several cars don't speed it up.
+//
+// Extra API: setLightLevel(v) – scales particle brightness (e.g. 0.25 at night, 1 by day);
+//            forget(vehicleLike) – drop a car's state (e.g. a remote player left).
+//            beginFrame(dt) – optional: advance the clock explicitly once per frame.
 import * as THREE from 'three';
 
-const MARK_SURFACES = { asphalt: true, curb: true };
+const MARK_SURFACES = { asphalt: true, concrete: true, curb: true };
 const DUST = {
   grass: [0.30, 0.30, 0.17],
   dirt: [0.42, 0.33, 0.22],
@@ -24,6 +31,8 @@ const _c = new THREE.Vector3();
 const _l = new THREE.Vector3();
 const _r = new THREE.Vector3();
 const _col = new THREE.Color();
+const _zero = new THREE.Vector3();
+const _up = new THREE.Vector3(0, 1, 0);
 
 // ---------------------------------------------------------------------------------------------
 // shaders
@@ -95,49 +104,27 @@ const partVert = /* glsl */`
     #include <fog_vertex>
   }`;
 const partFrag = /* glsl */`
-  uniform sampler2D uMap;
   uniform float uLight;
   varying vec2 vUv;
   varying float vAlpha;
   varying vec3 vColor;
   #include <fog_pars_fragment>
   void main() {
-    vec4 tex = texture2D(uMap, vUv);
-    float a = tex.a * vAlpha;
+    // flat-shaded hexagon puff: 6 triangular facets, each with its own fake light value
+    vec2 p = vUv * 2.0 - 1.0;
+    float ang = atan(p.y, p.x);
+    float sector = floor((ang + 3.14159265) / 1.04719755);       // 0..5
+    float mid = sector * 1.04719755 - 3.14159265 + 0.52359878;   // facet centre angle
+    float d = length(p) * cos(ang - mid);                         // hexagon distance (apothem units)
+    if (d > 0.86) discard;
+    float lit = 0.72 + 0.28 * sin(mid + 1.2);                     // light from the upper left
+    float a = vAlpha * (1.0 - 0.45 * smoothstep(0.5, 0.86, d));
     if (a < 0.004) discard;
-    gl_FragColor = vec4(vColor * uLight * (0.78 + 0.22 * tex.r), a);
+    gl_FragColor = vec4(vColor * uLight * lit, a);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
     #include <fog_fragment>
   }`;
-
-function smokeTexture() {
-  const s = 64;
-  const c = document.createElement('canvas');
-  c.width = c.height = s;
-  const g = c.getContext('2d');
-  const img = g.createImageData(s, s);
-  // soft blob with a few low-frequency lumps (deterministic pseudo noise)
-  const lumps = [];
-  let seed = 7;
-  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
-  for (let i = 0; i < 9; i++) lumps.push([0.3 + rnd() * 0.4, 0.3 + rnd() * 0.4, 0.12 + rnd() * 0.16]);
-  for (let y = 0; y < s; y++) for (let x = 0; x < s; x++) {
-    const u = (x + 0.5) / s, v = (y + 0.5) / s;
-    const r = Math.hypot(u - 0.5, v - 0.5) * 2;
-    let a = Math.max(0, 1 - r);
-    a = a * a * (3 - 2 * a);
-    let lump = 0;
-    for (const [lx, ly, lr] of lumps) lump += Math.max(0, 1 - Math.hypot(u - lx, v - ly) / lr);
-    const shade = Math.min(1, 0.55 + lump * 0.35);
-    const o = (y * s + x) * 4;
-    img.data[o] = img.data[o + 1] = img.data[o + 2] = shade * 255;
-    img.data[o + 3] = Math.min(1, a * (0.65 + lump * 0.45)) * 255;
-  }
-  g.putImageData(img, 0, 0);
-  const t = new THREE.CanvasTexture(c);
-  return t;
-}
 
 export class TireFx {
   constructor(scene, settings) {
@@ -176,10 +163,8 @@ export class TireFx {
     this.marks.frustumCulled = false;
     this.marks.renderOrder = 1;
     this.markHead = 0;
-    this.wheelState = [0, 1, 2, 3].map(() => ({
-      active: false, l: new THREE.Vector3(), r: new THREE.Vector3(), c: new THREE.Vector3(), a: 0,
-      smokeAcc: 0, dustAcc: 0,
-    }));
+    this.states = new WeakMap(); // vehicleLike → [4 wheel states]
+    this._seen = new Set();      // vehicles updated since the clock last advanced
     this._dirtyMin = Infinity; this._dirtyMax = -1; this._dirtyAll = false;
 
     // ---------------- particles (smoke + dust) ----------------
@@ -198,11 +183,9 @@ export class TireFx {
     pg.setAttribute('aColor', this.pColor);
     this._pAttrs = [this.pPos, this.pVel, this.pData, this.pColor];
     pg.instanceCount = NP;
-    this.smokeTex = smokeTexture();
     this.partUniforms = THREE.UniformsUtils.merge([THREE.UniformsLib.fog, {
-      uTime: { value: 0 }, uDrag: { value: 1.3 }, uLight: { value: 1 }, uMap: { value: null },
+      uTime: { value: 0 }, uDrag: { value: 1.3 }, uLight: { value: 1 },
     }]);
-    this.partUniforms.uMap.value = this.smokeTex;
     this.partMat = new THREE.ShaderMaterial({
       vertexShader: partVert, fragmentShader: partFrag, uniforms: this.partUniforms,
       transparent: true, depthWrite: false, fog: true,
@@ -280,10 +263,35 @@ export class TireFx {
     this._pMin = Infinity; this._pMax = -1;
   }
 
-  update(dt, vehicle) {
-    if (!vehicle || dt <= 0) return;
+  _wheels(vehicle) {
+    let ws = this.states.get(vehicle);
+    if (!ws) {
+      ws = [0, 1, 2, 3].map(() => ({
+        active: false, l: new THREE.Vector3(), r: new THREE.Vector3(), c: new THREE.Vector3(), a: 0,
+        smokeAcc: 0, dustAcc: 0,
+      }));
+      this.states.set(vehicle, ws);
+    }
+    return ws;
+  }
+
+  /** Drop the per-wheel state of a vehicle (optional – a WeakMap forgets it anyway). */
+  forget(vehicle) { this.states.delete(vehicle); }
+
+  /** Advance the shared particle clock (called automatically by update()). */
+  beginFrame(dt) {
     this.time += dt;
     this.partUniforms.uTime.value = this.time;
+    this._seen.clear();
+  }
+
+  update(dt, vehicle) {
+    if (!vehicle || dt <= 0 || !vehicle.wheels) return;
+    // the clock advances once per frame even when several cars call update(): a new frame starts
+    // when a vehicle that was already updated comes round again
+    if (this._seen.has(vehicle) || this._seen.size === 0) this.beginFrame(dt);
+    this._seen.add(vehicle);
+    const wheelState = this._wheels(vehicle);
     if (!this._manualLight && this.settings) {
       const tod = this.settings.timeOfDay;
       this.partUniforms.uLight.value = tod === 'night' ? 0.28 : tod === 'sunset' ? 0.75 : 1;
@@ -291,15 +299,17 @@ export class TireFx {
     const spec = vehicle.spec;
     const ww = spec ? spec.dims.wheelWidth : 0.22;
     const wr = spec ? spec.dims.wheelRadius : 0.33;
-    const vel = vehicle.velocity;
+    const vel = vehicle.velocity || _zero;
     const speed = vel.length();
-    _right.set(1, 0, 0).applyQuaternion(vehicle.quaternion);
+    _right.set(1, 0, 0);
+    if (vehicle.quaternion) _right.applyQuaternion(vehicle.quaternion);
 
     for (let i = 0; i < 4; i++) {
       const w = vehicle.wheels[i];
-      const s = this.wheelState[i];
+      const s = wheelState[i];
+      if (!w.contactPoint) continue;
       const skid = w.skid || 0;
-      const n = w.contactNormal;
+      const n = w.contactNormal || _up;
 
       // ---- skid marks ----
       if (w.contact && MARK_SURFACES[w.surface] && skid > SKID_MIN) {
@@ -384,7 +394,7 @@ export class TireFx {
     this.markPos.needsUpdate = true; this.markAlpha.needsUpdate = true;
     this.markHead = 0;
     this.markUniforms.uHead.value = 0;
-    for (const s of this.wheelState) { s.active = false; s.smokeAcc = 0; s.dustAcc = 0; }
+    this.states = new WeakMap();
     for (const at of [this.pPos, this.pVel, this.pColor]) at.clearUpdateRanges();
     this.pData.clearUpdateRanges();
     this._killData();
@@ -397,6 +407,5 @@ export class TireFx {
     this.markMat.dispose();
     this.particles.geometry.dispose();
     this.partMat.dispose();
-    this.smokeTex.dispose();
   }
 }

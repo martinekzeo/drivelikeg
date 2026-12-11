@@ -1,5 +1,5 @@
 // Persistent user settings + quality helper.
-const KEY = 'dlg.settings.v1';
+const KEY = 'dlg.settings.v2';
 
 const DEFAULTS = {
   quality: 'medium',      // 'low' | 'medium' | 'high'
@@ -9,8 +9,9 @@ const DEFAULTS = {
   autoShift: true,
   showFps: false,
   timeOfDay: 'day',
-  lastCar: 'kite',
-  lastPaint: null,
+  trafficDensity: 0.6,
+  steerSensitivity: 1,
+  lastMap: 'city',
 };
 
 function guessQuality() {

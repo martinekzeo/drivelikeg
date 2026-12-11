@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DRIVE LIKE G – netlab</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #1d2238; overflow: hidden; font: 13px/1.35 ui-monospace, Consolas, monospace; color: #e8ecff; }
+    #game { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+    #ui { position: fixed; inset: 0; pointer-events: none; }
+    #panel { position: fixed; left: 10px; top: 10px; width: 430px; max-height: calc(100vh - 20px); overflow: auto; z-index: 5;
+      background: rgba(16, 18, 32, .86); padding: 10px 12px; clip-path: polygon(0 0, 100% 0, calc(100% - 10px) 100%, 0 100%); }
+    #panel h1 { font: 800 italic 18px system-ui, sans-serif; margin: 0 0 8px; letter-spacing: .02em; }
+    #panel h1 b { color: #ff3b3b; }
+    #panel label { display: inline-flex; gap: 4px; align-items: center; margin: 2px 10px 2px 0; }
+    #panel input[type=number] { width: 56px; }
+    #panel input[type=range] { width: 90px; }
+    #panel button { font: 700 italic 13px system-ui, sans-serif; padding: 4px 12px; margin: 4px 6px 4px 0; border: 0; background: #ffcc33; cursor: pointer; }
+    #panel pre { margin: 8px 0 0; white-space: pre; font-size: 12px; }
+    .ok { color: #7dffa0; } .bad { color: #ff7d7d; }
+  </style>
+</head>
+<body>
+  <canvas id="game"></canvas>
+  <div id="ui"></div>
+  <div id="panel">
+    <h1>DRIVE LIKE <b>G</b> · netlab</h1>
+    <div>
+      <label>server <input id="url" size="24" placeholder="(auto)" /></label>
+      <label>room <input id="room" value="netlab" size="8" /></label>
+    </div>
+    <div>
+      <label>boti <input id="bots" type="number" min="1" max="15" value="6" /></label>
+      <button id="go">Připojit</button><button id="stop">Odpojit</button>
+    </div>
+    <div>
+      <label>lag <input id="lag" type="range" min="0" max="300" value="0" /> <span id="lagv">0</span> ms</label>
+      <label>jitter <input id="jit" type="range" min="0" max="150" value="0" /> <span id="jitv">0</span> ms</label>
+      <label>ztráta <input id="loss" type="range" min="0" max="50" value="0" /> <span id="lossv">0</span> %</label>
+    </div>
+    <div><label><input id="ghost" type="checkbox" checked /> pravda (drátěné boxy v čase renderu)</label></div>
+    <pre id="stats">–</pre>
+  </div>
+  <script type="module" src="./netlab.js"></script>
+</body>
+</html>

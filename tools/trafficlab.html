@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>DRIVE LIKE G – traffic lab</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #111; overflow: hidden; font: 13px/1.4 ui-monospace, Consolas, monospace; }
+    canvas { display: block; width: 100%; height: 100%; }
+    #hud { position: fixed; left: 10px; top: 8px; color: #e8e8e8; background: rgba(0,0,0,.5); padding: 6px 10px; border-radius: 6px; white-space: pre; pointer-events: none; }
+    #help { position: fixed; right: 10px; bottom: 8px; color: #ccc; background: rgba(0,0,0,.45); padding: 6px 10px; border-radius: 6px; white-space: pre; }
+  </style>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <div id="hud">loading…</div>
+  <div id="help">C camera · N night · +/- density · T run 10-min overlap test · D determinism test
+URL: ?night=1 &amp;cam=chase|high|side|top|show &amp;t=seconds &amp;density=0..1 &amp;seed=n &amp;test=1</div>
+  <script>
+    window.addEventListener("error", (e) => { document.getElementById("hud").textContent += "\nERROR: " + e.message + " @" + (e.filename||"") + ":" + e.lineno; });
+    window.addEventListener("unhandledrejection", (e) => { document.getElementById("hud").textContent += "\nREJECT: " + e.reason; });
+  </script>
+  <script type="module" src="./trafficlab.js"></script>
+</body>
+</html>

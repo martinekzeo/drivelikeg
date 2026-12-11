@@ -1,0 +1,23 @@
+DRIVE LIKE G – audio attribution
+================================
+The engine and car sounds in this folder are processed excerpts (de-chirped, looped, filtered, re-encoded)
+of real recordings. Full table with links: CREDITS.md in the project repository.
+
+CC BY 3.0 (https://creativecommons.org/licenses/by/3.0) – attribution required:
+  engines/v10      "BMW M5 E60 - engine and exhaust sound" by asTUBE (YouTube), via Wikimedia Commons
+                   https://commons.wikimedia.org/wiki/File:BMW_M5_E60_-_engine_and_exhaust_sound_(YouTube_lFomO9-3vdM).opus
+  engines/v10      "Lamborghini Gallardo Spyder - engine and exhaust sound" by Marc De Mesel (YouTube), via Wikimedia Commons
+                   https://commons.wikimedia.org/wiki/File:Lamborghini_Gallardo_Spyder_-_engine_and_exhaust_sound_(YouTube_J4tvTLGTebQ).opus
+  engines/rotary   "Mazda RX-8 - engine and exhaust sound" by cz125cz125 (YouTube), via Wikimedia Commons
+                   https://commons.wikimedia.org/wiki/File:Mazda_RX-8_-_engine_and_exhaust_sound_(YouTube_u-Lc2Nt3OR8).opus
+
+CC0 1.0 (public domain dedication) – credited as a courtesy, freesound.org:
+  engines/i4turbo, sfx/horn_loop   Chippy569 (Track Time Audio), "The Dyno Sessions: 190E" (sounds 162501, 162504, 162509,
+                                   162512, 162518, 162521, 162525, 162540)
+  engines/i4rally  dezoris (183654 DynoJet Scion FR-S), ulose2piranha (273334 WRX - Exhaust sounds)
+  engines/i6turbo  editboy23 (496171 Import car revs on Chassis Dyno with Turbo)
+  engines/v8       Ears68 (213665 DynomometerPulls-1700HP), kyles (637184 corvette idle/rev)
+  sfx/tyre_squeal  audible-edge (71739)        sfx/impact_*  qubodup (332056, 332058, 151624), RichieMcMullen (386798)
+  sfx/shift_clunk  greatsoundstube (629324)    sfx/pop_al*   modusmogulus (797835)
+  sfx/pop_small    Pól (385935)                sfx/backfire_big  CeebFrack (105351)
+  sfx/bov*         synthesised (no recording)

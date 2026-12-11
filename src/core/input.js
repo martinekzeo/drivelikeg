@@ -1,14 +1,18 @@
-// Input for DRIVE LIKE G (agent A): keyboard + Gamepad API → smoothed driving controls + one-shot actions.
+// Input for DRIVE LIKE G (agent PHYS): keyboard + Gamepad API → smoothed driving controls + one-shot actions.
 //
 // Keyboard: WASD / arrows drive, Space handbrake, E or Shift = shift up, Q or Ctrl = shift down,
-//           R reset, C camera, Esc / P pause, B look back (held).
+//           R reset, C camera, Esc / P pause, B look back (held), T / Enter chat, Tab player list (held),
+//           H horn (held), L lights.
+// Key events whose target is a form field (<input>, <textarea>, <select>, contenteditable) are ignored and never
+// preventDefault()-ed, so typing in the chat never drives the car.
 // Gamepad (standard mapping): RT throttle, LT brake, left stick steer, A handbrake, RB/LB shift up/down,
 //           Y camera, Back reset, Start pause, B look back (held).
 //
-// Keyboard steering is ramped and speed-aware (call setSpeed(ms) every frame): quick in hairpins, calm at 200 km/h,
+// Keyboard steering is ramped and speed-aware (call setSpeed(ms) every frame): full lock in ~0.17 s when slow,
+// ~0.33 s from 200 km/h (the physics also shrinks the lock with speed, so a tap = a clean lane change at 250 km/h),
 // with a faster return to centre. Gamepad steering is direct (deadzone + response curve).
 
-const ONE_SHOTS = ['shiftUp', 'shiftDown', 'reset', 'camera', 'pause', 'lookBack'];
+const ONE_SHOTS = ['shiftUp', 'shiftDown', 'reset', 'camera', 'pause', 'lookBack', 'chat', 'playerList', 'horn', 'lights'];
 
 // Keyboard code → role. Held roles feed the analog controls, one-shot roles queue an action.
 const KEYMAP = {
@@ -23,9 +27,13 @@ const KEYMAP = {
   KeyC: 'camera',
   Escape: 'pause', KeyP: 'pause',
   KeyB: 'lookBack',
+  KeyT: 'chat', Enter: 'chat', NumpadEnter: 'chat',
+  Tab: 'playerList',
+  KeyH: 'horn',
+  KeyL: 'lights',
 };
 // Keys whose default browser action (scrolling) must be suppressed.
-const PREVENT = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space']);
+const PREVENT = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'Tab']);
 
 // Gamepad button indices (standard mapping).
 const GP = { A: 0, B: 1, X: 2, Y: 3, LB: 4, RB: 5, LT: 6, RT: 7, BACK: 8, START: 9 };
@@ -52,7 +60,7 @@ function isFormField(t) {
 export class Input {
   constructor(target = window) {
     this.target = target;
-    this.controls = { throttle: 0, brake: 0, steer: 0, handbrake: 0, clutch: 0, lookBack: false };
+    this.controls = { throttle: 0, brake: 0, steer: 0, handbrake: 0, clutch: 0, lookBack: false, horn: false, playerList: false };
     this._enabled = true;
     this._speed = 0;
     this._held = Object.create(null);   // role → bool (keyboard)
@@ -68,7 +76,8 @@ export class Input {
       if (isFormField(e.target)) return;
       const role = KEYMAP[e.code];
       if (!role) return;
-      if (PREVENT.has(e.code)) e.preventDefault();
+      // Tab is only swallowed while driving (menus keep keyboard focus navigation).
+      if (PREVENT.has(e.code) && (this._enabled || e.code !== 'Tab')) e.preventDefault();
       if (e.repeat) return; // ignore auto-repeat (one-shots fire once, held keys are already held)
       this._held[role] = true;
       this._queue(role);
@@ -76,7 +85,7 @@ export class Input {
     this._onKeyUp = (e) => {
       const role = KEYMAP[e.code];
       if (!role) return;
-      if (PREVENT.has(e.code)) e.preventDefault();
+      if (PREVENT.has(e.code) && !isFormField(e.target) && (this._enabled || e.code !== 'Tab')) e.preventDefault();
       this._held[role] = false;
     };
     this._onBlur = () => { for (const k in this._held) this._held[k] = false; };
@@ -144,10 +153,10 @@ export class Input {
 
     // ---------- keyboard (smoothed) ----------
     const kTargetSteer = (h.right ? 1 : 0) - (h.left ? 1 : 0);
-    // Speed-aware rates: full lock in ~0.17 s when slow, ~0.5 s at 200 km/h; centring is faster.
+    // Speed-aware rates: full lock in ~0.17 s when slow, ~0.33 s from 200 km/h; centring is faster.
     const sp = clamp(this._speed / 55, 0, 1);
-    const steerRate = 6 - 4 * sp;
-    const returnRate = 9 - 4 * sp;
+    const steerRate = 6 - 3 * sp;
+    const returnRate = 9 - 2 * sp;
     const s = this._kSteer;
     let rate = steerRate;
     if (kTargetSteer === 0 || (s !== 0 && Math.sign(kTargetSteer) !== Math.sign(s))) rate = returnRate;
@@ -158,6 +167,7 @@ export class Input {
 
     if (!this._enabled) {
       c.throttle = 0; c.brake = 0; c.steer = 0; c.handbrake = 0; c.clutch = 0; c.lookBack = false;
+      c.horn = false; c.playerList = false;
       this._kSteer = 0; this._kThrottle = 0; this._kBrake = 0;
       return;
     }
@@ -171,6 +181,8 @@ export class Input {
     c.steer = clamp(kTargetSteer !== 0 || Math.abs(gpSteer) < 1e-3 ? this._kSteer : gpSteer, -1, 1);
     if (kTargetSteer === 0 && Math.abs(gpSteer) >= 1e-3) this._kSteer = gpSteer; // seamless hand-over
     c.lookBack = !!h.lookBack || gpLook;
+    c.horn = !!h.horn;
+    c.playerList = !!h.playerList;
   }
 
   dispose() {

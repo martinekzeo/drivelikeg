@@ -1,24 +1,38 @@
 import * as THREE from 'three';
 import { loadSettings } from './core/settings.js';
 import { Input } from './core/input.js';
+import { PhysicsWorld } from './core/physicsWorld.js';
+import { Showroom } from './core/showroom.js';
 import { CARS, getCar } from './data/cars.js';
-import { World } from './world/world.js';
-import { LapTimer } from './world/lapTimer.js';
+import { applyTune, defaultTune, carStats, PERF_PARTS } from './data/tuning.js';
+import { RIM_STYLES, SPOILERS, LOOK_LIMITS } from './car/looks.js';
+import { MAPS, createMap } from './maps/index.js';
+import { Traffic } from './traffic/traffic.js';
 import { Vehicle } from './physics/vehicle.js';
 import { CarView } from './car/carView.js';
 import { TireFx } from './fx/tireFx.js';
 import { EngineAudio } from './audio/engineAudio.js';
 import { UI } from './ui/ui.js';
 import { CameraRig } from './camera/cameraRig.js';
+import { Net } from './net/net.js';
+import { RemotePlayers } from './net/remotePlayers.js';
 
 const PHYSICS_DT = 1 / 120;
 const MAX_STEPS = 8;
+const TUNES_KEY = 'dlg.tunes.v1';
 
 const settings = loadSettings();
 const canvas = document.getElementById('game');
-const loading = document.getElementById('loading');
+const loadingEl = document.getElementById('loading');
+const loadingMsg = loadingEl.querySelector('.msg');
 
-// ---------- renderer ----------
+function showLoading(text) {
+  loadingMsg.textContent = text;
+  loadingEl.classList.remove('done');
+}
+function hideLoading() { loadingEl.classList.add('done'); }
+
+// ---------------------------------------------------------------- renderer
 const renderer = new THREE.WebGLRenderer({
   canvas,
   antialias: settings.quality !== 'low',
@@ -31,139 +45,362 @@ renderer.toneMappingExposure = 1.0;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFShadowMap;
 
+const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.08, 6000);
 const basePixelRatio = () => Math.min(window.devicePixelRatio || 1, settings.q(1, 1.5, 2));
 let resScale = 1;
+let viewShift = 0; // fraction of the screen width the showroom car is shifted right (menu panel on the left)
 function applySize() {
   renderer.setPixelRatio(basePixelRatio() * resScale);
   renderer.setSize(window.innerWidth, window.innerHeight, false);
   camera.aspect = window.innerWidth / window.innerHeight;
+  applyViewShift();
+}
+function applyViewShift() {
+  const w = window.innerWidth, h = window.innerHeight;
+  if (viewShift) camera.setViewOffset(w, h, -w * viewShift, 0, w, h);
+  else camera.clearViewOffset();
   camera.updateProjectionMatrix();
 }
+function setViewShift(v) { if (v !== viewShift) { viewShift = v; applyViewShift(); } }
+window.addEventListener('resize', () => applySize());
 
-const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 4000);
 applySize();
-window.addEventListener('resize', applySize);
 
-// ---------- game objects ----------
-const world = new World(scene, renderer, settings);
+// ---------------------------------------------------------------- core objects
+const showroom = new Showroom(renderer, settings);
+const gameScene = new THREE.Scene();
+let activeScene = showroom.scene;
+
+const physicsWorld = new PhysicsWorld();
+physicsWorld.map = showroom;
+
 const input = new Input(window);
-const rig = new CameraRig(camera, world);
+const rig = new CameraRig(camera, physicsWorld);
 const audio = new EngineAudio();
-const ui = new UI(document.getElementById('ui'), { cars: CARS, settings });
-const fx = new TireFx(scene, settings);
-let lapTimer = null;
+const fx = new TireFx(gameScene, settings);
+const net = new Net();
 
-let state = 'loading'; // loading | menu | driving | paused
+const ui = new UI(document.getElementById('ui'), {
+  cars: CARS, maps: MAPS, settings,
+  perfParts: PERF_PARTS, rimStyles: RIM_STYLES, spoilers: SPOILERS, lookLimits: LOOK_LIMITS,
+  carStats, applyTune, defaultTune,
+});
+
+// saved tunes per car
+let tunes = {};
+try { tunes = JSON.parse(localStorage.getItem(TUNES_KEY) || '{}'); } catch { tunes = {}; }
+const tuneFor = (carId) => ({ ...defaultTune(getCar(carId)), ...(tunes[carId] || {}) });
+function saveTune(carId, tune) {
+  tunes[carId] = { ...tune };
+  try { localStorage.setItem(TUNES_KEY, JSON.stringify(tunes)); } catch { /* ignore */ }
+}
+
+// ---------------------------------------------------------------- state
+let state = 'loading';      // loading | menu | garage (from pause) | driving | paused
+let mode = 'solo';          // solo | online
+let map = null;
+let mapId = null;
+let traffic = null;
+let remote = null;
 let vehicle = null;
 let carView = null;
-let currentCar = null;
-let currentPaint = null;
+let carId = null;
+let carTune = null;
+let lightsOn = false;
+let soloClock = 0;
+let playerListShown = false;
+let playerName = 'Hráč';
 
 const prevPos = new THREE.Vector3();
 const prevQuat = new THREE.Quaternion();
 const pose = { position: new THREE.Vector3(), quaternion: new THREE.Quaternion() };
+const passBy = [];
+const audioEnv = { tunnel: 0, passBy, passByCount: 0, cockpit: false };
+const others = [];
 
-function placeCar(spec, paint) {
-  if (carView && currentCar === spec.id) {
-    if (paint !== currentPaint) { carView.setPaint(paint); currentPaint = paint; }
+function syncPose() {
+  prevPos.copy(vehicle.position);
+  prevQuat.copy(vehicle.quaternion);
+  pose.position.copy(vehicle.position);
+  pose.quaternion.copy(vehicle.quaternion);
+}
+
+/** Create or update the player's car. keepPose = keep current position/velocity (live tune change). */
+function setPlayerCar(id, tune, keepPose = false) {
+  const spec = getCar(id);
+  const tuned = applyTune(spec, tune);
+  if (vehicle && carView && carId === id) {
+    vehicle.setSpec(tuned);
+    carView.setTune(tune);
+    carTune = tune;
     return;
   }
-  if (carView) { scene.remove(carView.object3D); carView.dispose(); }
-  currentCar = spec.id;
-  currentPaint = paint;
-  vehicle = new Vehicle(spec, world);
+  const oldPos = vehicle ? vehicle.position.clone() : null;
+  const oldQuat = vehicle ? vehicle.quaternion.clone() : null;
+  const oldVel = vehicle ? vehicle.velocity.clone() : null;
+  if (carView) { carView.object3D.parent?.remove(carView.object3D); carView.dispose(); }
+  carId = id;
+  carTune = tune;
+  vehicle = new Vehicle(tuned, physicsWorld);
   vehicle.autoShift = settings.autoShift;
-  vehicle.reset(world.spawn.position, world.spawn.heading);
-  carView = new CarView(spec, paint, settings);
-  scene.add(carView.object3D);
-  prevPos.copy(vehicle.position);
-  prevQuat.copy(vehicle.quaternion);
+  carView = new CarView(spec, tune, settings, { ownLight: true });
+  activeScene.add(carView.object3D);
+  rig.carView = carView;
   rig.carInfo = carView.info;
+  if (keepPose && oldPos) {
+    vehicle.reset(oldPos.clone().setY(oldPos.y - spec.dims.cgHeight), 0);
+    vehicle.quaternion.copy(oldQuat);
+    vehicle.velocity.copy(oldVel);
+  } else {
+    const sp = physicsWorld.map === showroom ? showroom.spawn : null;
+    if (sp) vehicle.reset(sp.position, sp.heading);
+  }
+  carView.setHeadlights(!!(map && physicsWorld.map === map && (lightsOn || map.isNight)));
+  carView.setInterior(rig.mode.id === 'cockpit' && state === 'driving');
+  syncPose();
   rig.snap();
 }
 
-function resetCarToTrack() {
-  const p = world.track.nearestPose(vehicle.position);
+function enterShowroom() {
+  activeScene = showroom.scene;
+  setViewShift(0.16);
+  physicsWorld.map = showroom;
+  physicsWorld.traffic = null;
+  physicsWorld.remote = null;
+  if (carView) {
+    showroom.scene.add(carView.object3D);
+    carView.setInterior(false);
+    carView.setHeadlights(false);
+  }
+  if (vehicle) { vehicle.reset(showroom.spawn.position, showroom.spawn.heading); syncPose(); }
+  if (remote) remote.setLabelsVisible(false);
+  rig.snap();
+}
+
+function enterGameScene() {
+  activeScene = gameScene;
+  setViewShift(0);
+  physicsWorld.map = map;
+  physicsWorld.traffic = traffic;
+  physicsWorld.remote = remote;
+  if (carView) {
+    gameScene.add(carView.object3D);
+    carView.setHeadlights(lightsOn || map.isNight);
+    carView.setInterior(rig.mode.id === 'cockpit');
+  }
+  if (remote) remote.setLabelsVisible(true);
+  rig.snap();
+}
+
+async function loadMap(id) {
+  if (map && mapId === id) return;
+  showLoading('NAČÍTÁM MAPU…');
+  await new Promise((r) => requestAnimationFrame(() => r()));
+  if (traffic) { traffic.dispose(); traffic = null; }
+  if (map) { map.dispose(); map = null; }
+  fx.clear();
+  mapId = id;
+  map = await createMap(id, gameScene, renderer, settings);
+  if (map.load) await map.load();
+  traffic = new Traffic(gameScene, map, settings, { seed: hashString('dlg-' + id) });
+  traffic.setDensity(settings.trafficDensity);
+  ui.setMinimap(map.minimap);
+  // compile shaders up front so the first frames don't hitch
+  try { renderer.compile(gameScene, camera); } catch { /* ignore */ }
+}
+
+function hashString(s) {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return h >>> 0;
+}
+
+function pickSpawn() {
+  const pts = map.spawnPoints;
+  if (mode !== 'online' || !remote) return pts[(Math.random() * pts.length) | 0];
+  // online: pick the spawn point farthest from other players
+  others.length = remote.others(others) || others.length;
+  let best = pts[0], bestD = -1;
+  for (const p of pts) {
+    let d = Infinity;
+    for (const o of others) d = Math.min(d, Math.hypot(o.x - p.position.x, o.z - p.position.z));
+    if (d > bestD) { bestD = d; best = p; }
+  }
+  return best;
+}
+
+function respawn(atNearestRoad = false) {
+  const p = atNearestRoad ? map.nearestRoadPose(vehicle.position) : pickSpawn();
   vehicle.reset(p.position, p.heading);
-  prevPos.copy(vehicle.position);
-  prevQuat.copy(vehicle.quaternion);
+  syncPose();
+  fx.clear();
   rig.snap();
 }
 
-// ---------- UI wiring ----------
-ui.onPreviewCar = (carId, paint) => {
-  const spec = getCar(carId);
-  placeCar(spec, paint || spec.paints[0]);
+function gameTime() { return mode === 'online' && net.connected ? net.serverTime() : soloClock; }
+
+// ---------------------------------------------------------------- UI wiring
+ui.setTunes(Object.fromEntries(CARS.map((c) => [c.id, tuneFor(c.id)])));
+
+ui.onPreview = ({ carId: id, tune, scene }) => {
+  if (audio.preload) audio.preload(getCar(id).sound);
+  if (activeScene === showroom.scene) setViewShift(scene === 'garage' ? 0.04 : 0.16);
+  setPlayerCar(id, tune, state === 'garage');
 };
 
-ui.onStart = async (cfg) => {
-  const spec = getCar(cfg.carId);
-  settings.lastCar = spec.id;
-  settings.lastPaint = cfg.paint;
-  if (cfg.timeOfDay && cfg.timeOfDay !== settings.timeOfDay) {
-    settings.timeOfDay = cfg.timeOfDay;
-    world.setTimeOfDay(cfg.timeOfDay);
-  }
+ui.onSaveTune = (id, tune) => {
+  saveTune(id, tune);
+  if (mode === 'online' && net.connected && state !== 'menu') net.updateCar(id, tune);
+};
+
+ui.onPlay = async ({ mode: m, mapId: mid, carId: id, tune, name }) => {
+  mode = m;
+  playerName = name || 'Hráč';
+  settings.lastMap = mid;
   settings.save();
-  placeCar(spec, cfg.paint || spec.paints[0]);
-  vehicle.reset(world.spawn.position, world.spawn.heading);
-  prevPos.copy(vehicle.position); prevQuat.copy(vehicle.quaternion);
-  fx.clear();
-  lapTimer.reset();
-  rig.snap();
+  if (tune) saveTune(id, tune);
+  try {
+    await loadMap(mid);
+    setPlayerCar(id, tune || tuneFor(id));
+    if (mode === 'online') {
+      showLoading('PŘIPOJUJI SE…');
+      ui.setNetStatus({ state: 'connecting' });
+      await net.connect({ name: playerName, mapId: mid, carId: id, tune: carTune });
+      if (remote) remote.dispose();
+      remote = new RemotePlayers(gameScene, net, {
+        createCarView: (spec, t) => new CarView(spec, t, settings, { ownLight: false }),
+        camera,
+        isNight: () => !!(map && map.isNight),
+        audio,
+      });
+      traffic.setDensity(0.6);
+    } else {
+      if (remote) { remote.dispose(); remote = null; }
+      traffic.setDensity(settings.trafficDensity);
+    }
+  } catch (e) {
+    console.error(e);
+    hideLoading();
+    if (mode === 'online') {
+      ui.setNetStatus({ state: 'error', message: e.message });
+      ui.toast(e.message || 'Připojení selhalo');
+      net.disconnect(true);
+      mode = 'solo';
+    } else ui.toast('Mapu se nepodařilo načíst: ' + e.message);
+    ui.showMain();
+    return;
+  }
+  enterGameScene();
+  respawn(false);
   try { await audio.start(); } catch (e) { console.warn('audio start failed', e); }
   audio.setVolume(settings.volume);
   audio.setMuted(settings.muted);
   input.enabled = true;
   state = 'driving';
   ui.showHud();
+  hideLoading();
+  if (mode === 'online') ui.addChat({ system: true, text: `Připojeno jako ${net.self ? net.self.name : playerName}. Chat: T, hráči: Tab.` });
 };
 
-ui.onPreviewTimeOfDay = (t) => world.setTimeOfDay(t);
-ui.onResume = () => resume();
-ui.onRestart = () => {
-  vehicle.reset(world.spawn.position, world.spawn.heading);
-  prevPos.copy(vehicle.position); prevQuat.copy(vehicle.quaternion);
-  fx.clear();
-  lapTimer.reset();
-  rig.snap();
+ui.onResume = (payload) => {
+  if (state === 'garage') {
+    enterGameScene();
+    if (payload && payload.carId) {
+      setPlayerCar(payload.carId, payload.tune || tuneFor(payload.carId), false);
+      if (mode === 'online' && net.connected) net.updateCar(carId, carTune);
+    }
+    respawn(true);
+  }
   resume();
 };
+
+ui.onRestart = () => {
+  if (state === 'garage') enterGameScene();
+  respawn(true);
+  resume();
+};
+
 ui.onQuit = () => {
+  if (mode === 'online') { net.disconnect(); if (remote) { remote.dispose(); remote = null; } }
+  mode = 'solo';
   state = 'menu';
   input.enabled = false;
   audio.setMuted(true);
-  ui.showMenu();
-  rig.snap();
+  enterShowroom();
+  ui.showMain();
 };
+
+ui.onChangeCar = () => {
+  // pause → garage: show the car in the showroom; online the world keeps running for others
+  state = 'garage';
+  input.enabled = false;
+  audio.setMuted(true);
+  enterShowroom();
+};
+
+ui.onGarageClose = ({ from, saved }) => {
+  if (from === 'pause' && !saved) {
+    // back to pause without saving: restore the car as it was
+    setPlayerCar(carId, tuneFor(carId), false);
+    enterGameScene();
+    respawn(true);
+    state = 'paused';
+    audio.setMuted(true);
+  }
+};
+
 ui.onSettings = (s) => {
   const qualityChanged = s.quality && s.quality !== settings.quality;
   Object.assign(settings, s);
   settings.save();
   if (vehicle) vehicle.autoShift = settings.autoShift;
+  if (traffic && s.trafficDensity != null && mode !== 'online') traffic.setDensity(settings.trafficDensity);
+  if (s.steerSensitivity != null && 'steerSensitivity' in input) input.steerSensitivity = settings.steerSensitivity;
   audio.setVolume(settings.volume);
   audio.setMuted(settings.muted || state !== 'driving');
-  if (qualityChanged) location.reload(); // simplest robust way to rebuild quality-dependent assets
+  if (qualityChanged) location.reload();
 };
+
+ui.onRefreshRooms = async () => {
+  try {
+    ui.setRooms(await net.listRooms());
+    if (!net.connected) ui.setNetStatus({ state: 'online', message: 'Server běží' });
+  } catch {
+    ui.setRooms([]);
+    if (!net.connected) ui.setNetStatus({ state: 'offline', message: 'Server je teď nedostupný' });
+  }
+};
+
+ui.onChat = (text) => {
+  if (mode === 'online' && net.connected) net.sendChat(text);
+  else ui.addChat({ name: playerName, text });
+};
+
+ui.onChatOpenChange = (open) => {
+  input.enabled = !open && state === 'driving';
+};
+
+net.on('status', (s) => ui.setNetStatus(s));
+net.on('chat', (m) => ui.addChat(m));
+net.on('disconnect', (e) => { if (e && e.message) ui.toast(e.message); });
 
 function pause() {
   if (state !== 'driving') return;
   state = 'paused';
   input.enabled = false;
-  audio.setMuted(true);
+  if (mode !== 'online') audio.setMuted(true);
   ui.showPause();
 }
 function resume() {
-  if (state !== 'paused') return;
+  if (state !== 'paused' && state !== 'garage') return;
   state = 'driving';
-  input.enabled = true;
+  input.enabled = !ui.chatOpen;
   audio.setMuted(settings.muted);
   ui.hidePause();
 }
-document.addEventListener('visibilitychange', () => { if (document.hidden) pause(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden && mode === 'solo') pause(); });
 
-// ---------- loop ----------
+// ---------------------------------------------------------------- loop
 let last = performance.now();
 let acc = 0;
 let fpsEma = 60;
@@ -178,26 +415,39 @@ function frame(now) {
   if (dt <= 0) return;
   fpsEma += (1 / dt - fpsEma) * 0.05;
   frameMsEma += (dt * 1000 - frameMsEma) * 0.05;
+  if (state === 'loading' || !vehicle) return;
 
-  if (state === 'loading') return;
-
-  input.setSpeed(vehicle ? Math.abs(vehicle.speed) : 0);
+  input.setSpeed(Math.abs(vehicle.speed));
   input.update(dt);
 
-  if (state === 'driving') {
-    if (input.consume('pause')) { pause(); }
-    if (input.consume('reset')) resetCarToTrack();
-    if (input.consume('camera')) ui.toast(rig.next());
+  const driving = state === 'driving';
+  const inGame = activeScene === gameScene;
+  if (driving) {
+    if (input.consume('pause')) pause();
+    if (input.consume('reset')) respawn(true);
+    if (input.consume('camera')) { rig.next(); carView.setInterior(rig.mode.id === 'cockpit'); }
     if (input.consume('shiftUp')) vehicle.shiftUp();
     if (input.consume('shiftDown')) vehicle.shiftDown();
+    if (input.consume('lights')) { lightsOn = !lightsOn; carView.setHeadlights(lightsOn || map.isNight); }
+    if (input.consume('chat')) ui.openChat();
   } else if (state === 'paused') {
     if (input.consume('pause')) resume();
   }
-  // drop stray one-shots outside driving
-  if (state !== 'driving') { input.consume('reset'); input.consume('camera'); input.consume('shiftUp'); input.consume('shiftDown'); }
+  if (!driving) for (const a of ['reset', 'camera', 'shiftUp', 'shiftDown', 'lights', 'chat']) input.consume(a);
 
-  // physics (also runs in menu so the showroom car settles on its suspension)
-  if (vehicle && state !== 'paused') {
+  // player list (held Tab)
+  const wantList = driving && !!input.controls.playerList;
+  if (wantList || playerListShown) {
+    const me = { name: (net.self && net.self.name) || playerName, carName: getCar(carId).name, ping: mode === 'online' ? Math.round(net.ping || 0) : 0 };
+    ui.setPlayerList(remote ? [me, ...remote.list()] : [me], wantList);
+    playerListShown = wantList;
+  }
+
+  // the world keeps running while paused online (others still drive), freezes solo
+  const simulate = state !== 'paused' || mode === 'online';
+  if (simulate && state !== 'garage') soloClock += inGame ? dt : 0;
+
+  if (simulate) {
     acc += dt;
     let steps = 0;
     while (acc >= PHYSICS_DT && steps < MAX_STEPS) {
@@ -213,57 +463,74 @@ function frame(now) {
     pose.quaternion.slerpQuaternions(prevQuat, vehicle.quaternion, alpha);
   }
 
-  if (vehicle) {
-    carView.update(vehicle, dt, pose);
-    if (state === 'menu') rig.orbit(dt, pose, vehicle.spec);
-    else rig.update(dt, pose, vehicle, input.controls.lookBack);
-    if (state === 'driving') {
-      fx.update(dt, vehicle);
-      audio.update(dt, vehicle);
-      const lap = lapTimer.update(vehicle.position, dt);
-      if (lap.justFinished) ui.toast(lap.last === lap.best ? 'Nové osobní maximum!' : 'Kolo dokončeno');
-      ui.updateHud(dt, vehicle, lap, { fps: fpsEma, cameraName: rig.mode.name, autoShift: settings.autoShift });
-    }
+  if (inGame) {
+    if (traffic) traffic.update(dt, gameTime());
+    if (remote) remote.update(dt);
   }
 
-  world.update(dt, pose.position, camera);
-  renderer.render(scene, camera);
+  carView.update(vehicle, dt, pose);
+  if (!inGame) rig.orbit(dt, pose, vehicle.spec);
+  else rig.update(dt, pose, vehicle, driving && input.controls.lookBack);
 
-  // dynamic resolution: keep ~60 fps on integrated GPUs
+  if (inGame) {
+    fx.update(dt, vehicle);
+    if (mode === 'online' && net.connected) {
+      net.lights = lightsOn || !!map.isNight;
+      net.horn = !!input.controls.horn;
+      net.sendState(vehicle);
+    }
+    if (state === 'driving' || (state === 'paused' && mode === 'online')) {
+      audioEnv.cockpit = rig.mode.id === 'cockpit';
+      audioEnv.tunnel = map.tunnelFactor ? map.tunnelFactor(pose.position) : 0;
+      audioEnv.passByCount = traffic ? traffic.nearby(pose.position, 45, passBy) : 0;
+      audio.setListener(camera);
+      audio.horn(driving && !!input.controls.horn);
+      audio.update(dt, vehicle, audioEnv);
+    }
+    if (state === 'driving' || state === 'paused') {
+      const count = remote ? remote.others(others) : 0;
+      if (typeof count === 'number') others.length = count;
+      ui.updateHud(dt, vehicle, {
+        fps: fpsEma, cameraName: rig.mode.name, autoShift: settings.autoShift,
+        players: remote ? remote.count + 1 : 1, others,
+      });
+    }
+    map.update(dt, pose.position, camera);
+  }
+
+  renderer.render(activeScene, camera);
+
+  // dynamic resolution (ignore throttled/background frames where the gap isn't GPU-bound)
   if (settings.dynamicResolution) {
     resTimer += dt;
     if (resTimer > 1.0) {
       resTimer = 0;
       const old = resScale;
-      if (frameMsEma > 18.5 && resScale > 0.6) resScale = Math.max(0.6, resScale - 0.1);
+      if (frameMsEma > 18.5 && frameMsEma < 45 && resScale > 0.6) resScale = Math.max(0.6, resScale - 0.1);
       else if (frameMsEma < 14.5 && resScale < 1) resScale = Math.min(1, resScale + 0.05);
       if (old !== resScale) renderer.setPixelRatio(basePixelRatio() * resScale);
     }
   }
 }
 
-// ---------- boot ----------
+// ---------------------------------------------------------------- boot
 (async function boot() {
   try {
-    await world.load();
-    world.setTimeOfDay(settings.timeOfDay);
-    lapTimer = new LapTimer(world.track, 'dlg.best.v1');
-    ui.setMinimap(world.track.points);
-    const spec = getCar(settings.lastCar);
-    placeCar(spec, settings.lastPaint || spec.paints[0]);
-    pose.position.copy(vehicle.position);
-    pose.quaternion.copy(vehicle.quaternion);
+    const firstCar = ui.carId && CARS.some((c) => c.id === ui.carId) ? ui.carId : CARS[0].id;
+    setPlayerCar(firstCar, tuneFor(firstCar));
     state = 'menu';
     input.enabled = false;
-    ui.showMenu();
-    loading.classList.add('done');
-    setTimeout(() => loading.remove(), 800);
+    ui.showMain();
+    hideLoading();
   } catch (e) {
     console.error(e);
-    loading.querySelector('.msg').textContent = 'Chyba při načítání: ' + e.message;
+    loadingMsg.textContent = 'Chyba při načítání: ' + e.message;
   }
   requestAnimationFrame((t) => { last = t; frame(t); });
 })();
 
 // debug handle
-window.__dlg = { get vehicle() { return vehicle; }, world, renderer, camera, settings, get state() { return state; } };
+window.__dlg = {
+  get vehicle() { return vehicle; }, get map() { return map; }, get traffic() { return traffic; },
+  get state() { return state; }, renderer, camera, settings, net, ui,
+};

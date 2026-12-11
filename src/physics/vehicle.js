@@ -1,4 +1,4 @@
-// Vehicle physics for DRIVE LIKE G (agent A).
+// Vehicle physics for DRIVE LIKE G (agent PHYS).
 //
 // Semi-sim / arcade car model, stepped at a fixed 120 Hz by main.js:
 //   * rigid body (mass, box inertia tensor × inertiaScale, CoM at origin), semi-implicit Euler
@@ -10,8 +10,15 @@
 //     automatic gearbox with arcade auto-reverse, limited-slip differentials, AWD 40/60 split
 //   * brakes with bias + simple ABS, rear handbrake (cuts drive to the rear axle like a clutch kick)
 //   * aero drag + downforce, rolling resistance from the surface, off-road tyre factor
-//   * driver aids for keyboard drifting: counter-steer assist + yaw damping while a slide grows (TUNING)
-//   * horizontal collisions via world.collide() (3 circles along the body), body-ground contact (box corners)
+//   * driver aids for keyboard drifting: counter-steer assist (only beyond a few degrees of slide) + yaw damping
+//     while a slide grows; highway aids: speed-sensitive lock sized to ~80 % of the grip, stiffer rear tyres
+//     (linear-range understeer), ESC-like yaw-rate tracking above ~100 km/h (no tank-slappers), straight-line
+//     traction aid up to ~160 km/h (TUNING)
+//   * horizontal collisions via world.collide() (3 circles along the body, swept in sub-steps so nothing tunnels at
+//     330 km/h), resolved against kinematic obstacles with RELATIVE velocity (traffic, other players, walls), with
+//     Coulomb friction (wall scrapes slow you, do not stop you); body-ground contact (box corners)
+//   * multi-level ground: every world.sample() passes the probe's world y as yHint (bridges / tunnels / interchanges)
+//   * setSpec(spec): live swap of a tuned spec (garage) without touching the pose
 //   * NaN / explosion guard (restores last safe pose)
 //
 // Conventions (CONTRACTS.md): body forward = -Z, right = +X, up = +Y, origin = CoM. Wheels 0 FL, 1 FR, 2 RL, 3 RR.
@@ -32,13 +39,21 @@ const HALF_PI = Math.PI / 2;
 export const TUNING = {
   counterSteer: 0.4,     // 0..1 fraction of the body slip angle fed back into the front wheels (keyboard drift catch)
   yawDamp: 1.0,          // 1/s extra yaw damping applied only while a slide is growing
+  counterSteerDead: [0.04, 0.12], // rad: counter-steer assist fades in over this |β| range (none in normal cornering)
+  yawTrack: 3.0,         // 1/s high-speed yaw-rate tracking gain (stability assist), 0 = off
+  yawTrackSpeed: [22, 40], // m/s: the assist fades in over this speed range
+  yawTrackGrip: 0.85,    // demanded yaw rate is clamped to this fraction of the grip limit
   abs: true,             // foot brake limited to what the tyre can take (no lock-up on keyboard)
   rollCentre: 0.15,      // 0 = tyre forces at the contact patch (max body roll), 1 = at CoM height (no roll moment)
   steerRate: 3.2,        // rad/s, max speed of the steering rack at the wheels
   ackermann: 0.5,        // 0 = parallel steer, 1 = full Ackermann
   steerRefSpeed: 20,     // m/s (~72 km/h) at which steering lock = maxAngle × steering.highSpeedFactor
-  steerSlipMargin: 0.5,  // high-speed lock floor: geometric max-grip angle + this × peakSlipAngle
+  steerSlipMargin: 0.2,  // high-speed lock floor: geometric angle for steerGripUse × grip + this × peakSlipAngle
+  rearSlipStiff: 0.8,    // rear peak slip angle = front × this (stiffer rear = stable linear-range understeer)
+  rearGrip: 1.0,         // rear tyre grip multiplier (wider rear tyres)
+  steerGripUse: 0.8,     // fraction of the tyre grip a full keyboard lock asks for at high speed
   driveEfficiency: 0.88, // gearbox + diff losses
+  launchMaxSpeed: 45,    // m/s: launch control / straight-line traction aid active below this (not while steering)
 };
 
 // Low-speed tyre stabilisation.
@@ -49,10 +64,16 @@ const STICK_K = 60;      // anchor stiffness per Newton of load (N/m per N)
 const STICK_ZETA = 0.8;  // anchor damping ratio
 const WHEEL_MASS = 22;   // kg, used for the default wheel inertia
 const REVERSE_MAX_SPEED = 9; // m/s (~32 km/h)
+const LOOSE_GRIP = 0.9;      // surface grip below this = loose (grass, dirt, sand)
+const SWEEP_STEP = 0.32;     // m, max horizontal travel between two obstacle tests (anti-tunnelling)
+const SWEEP_MAX = 8;         // max sub-steps per physics step
+// Obstacle contact response per kind: restitution, Coulomb friction.
+const E_STATIC = 0.12, MU_STATIC = 0.22;
+const E_DYNAMIC = 0.22, MU_DYNAMIC = 0.3;
+const CT_STRIDE = 11;        // floats per stored obstacle contact
 
 // Small scratch objects (module level, never reallocated).
 const _probe = new THREE.Vector3();
-const _hit = { normal: new THREE.Vector3(), depth: 0 };
 const _up = new THREE.Vector3(0, 1, 0);
 const _qTmp = new THREE.Quaternion();
 const _vTmp = new THREE.Vector3();
@@ -69,7 +90,6 @@ function tireShape(rho, slide, falloff) {
 
 export class Vehicle {
   constructor(spec, world) {
-    this.spec = spec;
     this.world = world;
 
     // ---- public state (contract) ----
@@ -84,7 +104,9 @@ export class Vehicle {
     this.brake = 0;
     this.steerAngle = 0;
     this.autoShift = spec.gearbox.auto !== false;
-    this.impact = { strength: 0, time: -1 };
+    // impact: strength 0..1 (scaled by the relative normal speed), time = this.time of the hit;
+    // extras: speed (relative normal speed, m/s), kind ('static'|'traffic'|'player'|'ground').
+    this.impact = { strength: 0, time: -1, speed: 0, kind: 'static' };
 
     // ---- extra read-only state (beyond contract, handy for HUD/audio/debug) ----
     this.time = 0;          // accumulated sim time (s)
@@ -92,9 +114,76 @@ export class Vehicle {
     this.limiter = false;   // true while the rev limiter cuts
     this.slipAngleBody = 0; // rad, body slip angle (drift angle), + = velocity to the right of the nose
     this.lateralG = 0;      // lateral acceleration in g (smoothed)
+    this.contactKind = null; // kind of the obstacle touched this step (null = none)
 
+    // Wheels: objects are created once (other modules may keep references), constants filled by _derive().
+    this.wheels = [];
+    for (let i = 0; i < 4; i++) {
+      this.wheels.push({
+        // contract fields
+        anchor: new THREE.Vector3(),
+        offset: 0,
+        contact: false,
+        contactPoint: new THREE.Vector3(),
+        contactNormal: new THREE.Vector3(0, 1, 0),
+        spinAngle: 0,
+        angularVelocity: 0,
+        steer: 0,
+        load: 0,
+        slipRatio: 0,
+        slipAngle: 0,
+        skid: 0,
+        surface: 'asphalt',
+        // internal constants (see _derive)
+        _front: i < 2, _axle: i < 2 ? 0 : 1, _side: i % 2 === 0 ? -1 : 1,
+        _k: 0, _c: 0, _arb: 0, _x0: 0, _droop: 0, _bump: 0, _staticLoad: 0, _radius: 0.3, _inertia: 1,
+        _driveShare: 0, _brakeShare: 0,
+        // internal per-step state
+        _fs: 0,             // suspension force this step (before clamping)
+        _o: 0,              // raw (unclamped) compression offset
+        _wx: 0, _wy: 0, _wz: 0, // world wheel centre at rest compression
+        _grip: 1, _rolling: 0.015,
+        _anchored: false, _ancX: 0, _ancY: 0, _ancZ: 0,
+        _driveT: 0,
+      });
+    }
+
+    // Gearbox / engine state.
+    this._shiftTimer = 0;
+    this._shiftCooldown = 0;
+    this._reverseHold = 0;
+    this._clutchLocked = false;
+    this._limiterTimer = 0;
+    this._lastDrivenW = 0;
+
+    // Rotation matrix (column-major-ish: m[c*3+r]); columns = body X (right), Y (up), Z (back) in world.
+    this._m = new Float64Array(9);
+    this._F = new Float64Array(3);
+    this._T = new Float64Array(3);
+    this._tmp = new Float64Array(3);
+
+    // Ground sample out-object, reused.
+    this._s = { height: 0, normal: new THREE.Vector3(0, 1, 0), surface: 'asphalt', grip: 1, rolling: 0.015 };
+    // Obstacle hit out-object, reused (contract: normal, depth, velocity, kind).
+    this._hit = { normal: new THREE.Vector3(), depth: 0, velocity: new THREE.Vector3(), kind: 'static' };
+    this._ct = new Float64Array(3 * CT_STRIDE); // contacts of one pass (see _contactPass)
+    this._ctKind = ['static', 'static', 'static'];
+
+    // Safe pose for NaN recovery.
+    this._safePos = new THREE.Vector3();
+    this._safeQuat = new THREE.Quaternion();
+    this._safeTimer = 0;
+
+    this._derive(spec);
+  }
+
+  /** (Re)compute every spec-derived constant. Keeps the dynamic state (pose, velocities, wheel spin, gear). */
+  _derive(spec) {
+    this.spec = spec;
     const d = spec.dims;
     const m = spec.mass;
+    const sus = spec.suspension;
+    const tires = spec.tires;
     this.invMass = 1 / m;
     // Box inertia tensor (body axes): X = pitch, Y = yaw, Z = roll.
     const s = spec.inertiaScale || 1;
@@ -102,11 +191,17 @@ export class Vehicle {
     this.inertia = [m / 12 * (H * H + L * L) * s, m / 12 * (W * W + L * L) * s, m / 12 * (W * W + H * H) * s];
     this.invInertia = [1 / this.inertia[0], 1 / this.inertia[1], 1 / this.inertia[2]];
 
+    // Ride height (garage tune, physics side): the body sits `rideHeight` closer/further from the wheels.
+    // Wheel anchors (cgHeight) are untouched so visuals stay consistent; the lower CoM is modelled by applying the
+    // tyre forces that much higher (less load transfer), and the body box moves with the ride height (bottoming).
+    const rh = sus.rideHeight || 0;
+    this.rideHeight = rh;
+
     // Body box (for collisions / ground contact). Body assumed centred between the axles.
     const anchors = wheelAnchors(spec);
     this.bodyCz = (anchors[0].z + anchors[2].z) / 2;
-    this.bodyBottom = d.groundClearance - d.cgHeight;
-    this.bodyTop = d.height - d.cgHeight;
+    this.bodyBottom = d.groundClearance + rh - d.cgHeight;
+    this.bodyTop = d.height + rh - d.cgHeight;
     // Collision circles (front, centre, rear) along body Z.
     const cr = W / 2;
     this.colRadius = cr;
@@ -131,83 +226,37 @@ export class Vehicle {
     const drive = spec.drive;
     // Fraction of drive torque per axle (front, rear).
     this.axleSplit = drive === 'FWD' ? [1, 0] : drive === 'RWD' ? [0, 1] : [0.4, 0.6];
-    const tires = spec.tires;
     // Limited-slip differential (per axle): locking torque = preload + ramp * |axle torque|.
     const defLsd = drive === 'FWD' ? [0.15, 0] : drive === 'RWD' ? [0, 0.6] : [0.25, 0.45];
     this.lsdRamp = tires.lsd ? tires.lsd : defLsd;
     this.lsdPreload = drive === 'FWD' ? [30, 0] : drive === 'RWD' ? [0, 120] : [60, 100];
 
     // ---- wheels ----
-    const sus = spec.suspension;
     const wheelI = tires.wheelInertia || 0.5 * WHEEL_MASS * d.wheelRadius * d.wheelRadius * 1.2;
-    this.wheels = anchors.map((a, i) => {
-      const front = i < 2;
-      const ax = front ? 0 : 1;
+    const travel = sus.travel;
+    for (let i = 0; i < 4; i++) {
+      const w = this.wheels[i];
+      const a = anchors[i];
+      const ax = w._axle;
       const k = sus.stiffness[ax];
-      const staticLoad = m * GRAVITY * (front ? d.frontWeight : 1 - d.frontWeight) / 2;
+      const staticLoad = m * GRAVITY * (w._front ? d.frontWeight : 1 - d.frontWeight) / 2;
       const x0 = staticLoad / k; // static spring compression (anchor = wheel centre at this compression)
-      return {
-        // contract fields
-        anchor: a,
-        offset: 0,
-        contact: false,
-        contactPoint: new THREE.Vector3(),
-        contactNormal: new THREE.Vector3(0, 1, 0),
-        spinAngle: 0,
-        angularVelocity: 0,
-        steer: 0,
-        load: 0,
-        slipRatio: 0,
-        slipAngle: 0,
-        skid: 0,
-        surface: 'asphalt',
-        // internal constants
-        _front: front,
-        _axle: ax,
-        _side: a.x < 0 ? -1 : 1,
-        _k: k,
-        _c: sus.damping[ax],
-        _arb: sus.antiRoll[ax],
-        _x0: x0,
-        _droop: Math.min(sus.travel * 0.45, x0 + 0.02),
-        _bump: sus.travel * 0.55,
-        _staticLoad: staticLoad,
-        _radius: d.wheelRadius,
-        _inertia: wheelI,
-        _driveShare: this.axleSplit[ax] * 0.5,
-        _brakeShare: front ? spec.brakes.bias : 1 - spec.brakes.bias,
-        // internal per-step state
-        _fs: 0,             // suspension force this step (before clamping)
-        _o: 0,              // raw (unclamped) compression offset
-        _wx: 0, _wy: 0, _wz: 0, // world wheel centre at rest compression
-        _grip: 1, _rolling: 0.015,
-        _anchored: false, _ancX: 0, _ancY: 0, _ancZ: 0,
-        _driveT: 0,
-      };
-    });
-
-    // Gearbox / engine state.
+      w.anchor.copy(a);
+      w._side = a.x < 0 ? -1 : 1;
+      w._k = k;
+      w._c = sus.damping[ax];
+      w._arb = sus.antiRoll[ax];
+      w._x0 = x0;
+      w._droop = Math.min(travel * 0.45, x0 + 0.02);
+      w._bump = travel * 0.55;
+      w._staticLoad = staticLoad;
+      w._radius = d.wheelRadius;
+      w._inertia = wheelI;
+      w._driveShare = this.axleSplit[ax] * 0.5;
+      w._brakeShare = w._front ? spec.brakes.bias : 1 - spec.brakes.bias;
+    }
     this.nGears = spec.gearbox.ratios.length - 1;
-    this._shiftTimer = 0;
-    this._shiftCooldown = 0;
-    this._reverseHold = 0;
-    this._clutchLocked = false;
-    this._limiterTimer = 0;
-    this._lastDrivenW = 0;
-
-    // Rotation matrix (column-major-ish: m[c*3+r]); columns = body X (right), Y (up), Z (back) in world.
-    this._m = new Float64Array(9);
-    this._F = new Float64Array(3);
-    this._T = new Float64Array(3);
-    this._tmp = new Float64Array(3);
-
-    // Ground sample out-object, reused.
-    this._s = { height: 0, normal: new THREE.Vector3(0, 1, 0), surface: 'asphalt', grip: 1, rolling: 0.015 };
-
-    // Safe pose for NaN recovery.
-    this._safePos = new THREE.Vector3();
-    this._safeQuat = new THREE.Quaternion();
-    this._safeTimer = 0;
+    if (this.gear > this.nGears) this.gear = this.nGears;
   }
 
   // ------------------------------------------------------------------------------------------------
@@ -216,7 +265,7 @@ export class Vehicle {
 
   /** Place the car resting on the ground at `position` (a ground point) facing `heading`, zero velocities. */
   reset(position, heading) {
-    const s = this._sample(position.x, position.z);
+    const s = this._sample(position.x, position.z, Number.isFinite(position.y) ? position.y + 0.5 : Infinity);
     const n = s.normal;
     // Orientation: heading about world Y, then tilted to match the ground normal.
     this.quaternion.setFromAxisAngle(_up, heading || 0);
@@ -241,6 +290,17 @@ export class Vehicle {
     this._safePos.copy(this.position);
     this._safeQuat.copy(this.quaternion);
     this._safeTimer = 0;
+  }
+
+  /**
+   * Swap the spec live (garage tune while driving / in the showroom) without resetting pose or velocities.
+   * Recomputes every derived constant; keeps the gear if it still exists.
+   */
+  setSpec(spec) {
+    if (!spec || spec === this.spec) return;
+    this._derive(spec);
+    this._clutchLocked = false;
+    for (const w of this.wheels) w._anchored = false;
   }
 
   /** Manual gear change up (R → N → 1 → … → top). Ignored while autoShift is on (except R → 1). */
@@ -318,16 +378,17 @@ export class Vehicle {
     {
       const st = spec.steering;
       // Speed-sensitive lock: highSpeedFactor = fraction of maxAngle left at TUNING.steerRefSpeed, falling ~1/v²
-      // beyond, but never below the geometric angle for a max-grip corner plus part of the peak slip angle
-      // (so full keyboard lock at speed sits near the grip limit instead of far past it).
+      // beyond, but never below the geometric angle for a steerGripUse × grip corner plus a little slip angle
+      // (so full keyboard lock at 250 km/h asks for ~80 % of the grip: a quick, clean lane change, not a spin).
       const vr = vAbs / TUNING.steerRefSpeed;
-      const geo = d.wheelbase * spec.tires.grip * GRAVITY / Math.max(vAbs * vAbs, 1);
+      const geo = d.wheelbase * TUNING.steerGripUse * spec.tires.grip * GRAVITY / Math.max(vAbs * vAbs, 1);
       const lock = Math.min(st.maxAngle, Math.max(st.maxAngle / (1 + (1 / st.highSpeedFactor - 1) * vr * vr),
         geo + spec.tires.peakSlipAngle * TUNING.steerSlipMargin));
       let target = steerIn * lock;
       if (vFwd > 3) {
         // Counter-steer assist: point the front wheels a bit toward the direction of travel.
-        target += TUNING.counterSteer * beta * smoothstep(3, 8, vFwd);
+        target += TUNING.counterSteer * beta * smoothstep(3, 8, vFwd) *
+          smoothstep(TUNING.counterSteerDead[0], TUNING.counterSteerDead[1], Math.abs(beta));
       }
       target = clamp(target, -st.maxAngle, st.maxAngle);
       const maxD = TUNING.steerRate * dt;
@@ -363,7 +424,7 @@ export class Vehicle {
       const oz = m[2] * a.x + m[5] * a.y + m[8] * a.z;
       const wx = p.x + ox, wy = p.y + oy, wz = p.z + oz;
       w._wx = wx; w._wy = wy; w._wz = wz;
-      this._sample(wx, wz);
+      this._sample(wx, wz, wy); // ray origin = hub at rest compression (multi-level: bridges / tunnels)
       let nx = s.normal.x, ny = s.normal.y, nz = s.normal.z;
       if (!(ny > 0.05)) { nx = 0; ny = 1; nz = 0; }
       const un = ux * nx + uy * ny + uz * nz;
@@ -466,11 +527,11 @@ export class Vehicle {
     }
     this.limiter = this._limiterTimer > 0;
     // Launch control (spec.engine.launchSlip = max driven-wheel slip relative to the tyre's peak slip ratio,
-    // 0/undefined = off; 1.0 = clean launch, ~1.5 = smoky). Active in straight-line pulls below ~90 km/h; holding
+    // 0/undefined = off; 1.0 = clean launch, ~1.5 = smoky). Active in straight-line pulls below ~160 km/h; holding
     // the brake together with the throttle disables it → burnout. Implemented as a velocity-level clamp on the
     // driven wheels' spin (in the tyre loop below): exact and unconditionally stable.
     const lc = eng.launchSlip || 0;
-    const lcActive = lc > 0 && thr > 0.05 && this.gear !== 0 && !disengaged && brk < 0.05 && vAbs < 25 &&
+    const lcActive = lc > 0 && thr > 0.05 && this.gear !== 0 && !disengaged && brk < 0.05 && vAbs < TUNING.launchMaxSpeed &&
       Math.abs(steerIn) < 0.25;
     // Reverse speed limiter.
     if (this.gear === -1 && engineTorque > 0) {
@@ -508,7 +569,8 @@ export class Vehicle {
     const lonScale = tires.longitudinal ?? 1;
     const offroad = tires.offroad ?? 0;
     const refLoad = mass * GRAVITY / 4;
-    const rcLift = TUNING.rollCentre * d.cgHeight;
+    // Tyre forces act this far above the contact patch (roll-centre lift; a lowered car = lower CoM = higher lift).
+    const rcLift = TUNING.rollCentre * d.cgHeight - this.rideHeight;
     let latAccSum = 0;
     for (let i = 0; i < 4; i++) {
       const w = wheels[i];
@@ -550,16 +612,20 @@ export class Vehicle {
       const vLat = vpx * sx_ + vpy * sy_ + vpz * sz_;
 
       // Grip: tyre × surface (off-road tyres lose less on loose surfaces) × load sensitivity.
-      const surf = w._grip + (1 - w._grip) * offroad * (w._grip < 0.95 ? 1 : 0);
-      const asphaltPenalty = w._grip >= 0.95 ? 1 - offroad * 0.12 : 1;
+      // offroad > 0: rally tyres (lose less on loose ground, a bit less on tarmac); offroad < 0: semi-slicks
+      // (lose MORE on loose ground). Sealed surfaces (asphalt, concrete, curbs) have grip >= LOOSE_GRIP.
+      const loose = w._grip < LOOSE_GRIP;
+      const surf = loose ? w._grip + (1 - w._grip) * offroad : w._grip;
+      const asphaltPenalty = loose ? 1 : 1 - (offroad > 0 ? offroad : 0) * 0.12;
       const N = w.load;
-      const mu = tires.grip * surf * asphaltPenalty * clamp(1 + loadSens * (1 - N / refLoad), 0.7, 1.25);
+      const mu = tires.grip * surf * asphaltPenalty * clamp(1 + loadSens * (1 - N / refLoad), 0.7, 1.25) *
+        (w._front ? 1 : TUNING.rearGrip);
       const Dx = mu * N * lonScale;
       const Dy = mu * N * latScale;
 
       const vden = Math.max(Math.abs(vL), V_LONG_MIN);
       const alpha = Math.atan2(vLat, Math.max(Math.abs(vL), V_LAT_MIN));
-      const sy = alpha / peakSA;
+      const sy = alpha / (w._front ? peakSA : peakSA * TUNING.rearSlipStiff);
 
       // ABS: the foot brake may not exceed what the tyre can transmit given the current lateral slip.
       if (TUNING.abs && Tfoot > 0 && vAbs > 3) {
@@ -568,7 +634,7 @@ export class Vehicle {
         if (Tfoot > cap) Tfoot = cap;
       }
       // Rolling resistance as a resisting wheel torque (cannot push the car backwards → no creep).
-      const rollC = w._rolling * (w._grip < 0.95 ? 1 - 0.4 * offroad : 1);
+      const rollC = w._rolling * (loose ? 1 - 0.4 * offroad : 1);
       const Trr = rollC * N * rad;
 
       // --- implicit wheel spin integration with a linearised tyre ---
@@ -664,6 +730,19 @@ export class Vehicle {
         const k = TUNING.yawDamp * this.inertia[1] * smoothstep(0.06, 0.35, Math.abs(beta));
         T[0] -= k * yawRate * ux; T[1] -= k * yawRate * uy; T[2] -= k * yawRate * uz;
       }
+      // High-speed stability (ESC-like): above ~100 km/h the yaw rate is pulled toward the steering's kinematic
+      // yaw rate (clamped below the grip limit). Kills yaw overshoot / tank-slappers after quick keyboard lane
+      // changes and keeps the car straight at 300 km/h. Off while sliding (|β| large) or on the handbrake.
+      if (TUNING.yawTrack > 0 && vFwd > TUNING.yawTrackSpeed[0] && hb < 0.3) {
+        const fade = smoothstep(TUNING.yawTrackSpeed[0], TUNING.yawTrackSpeed[1], vFwd) *
+          (1 - smoothstep(0.1, 0.25, Math.abs(beta)));
+        if (fade > 0) {
+          const rMax = TUNING.yawTrackGrip * tires.grip * GRAVITY / vFwd;
+          const rDes = clamp(-vFwd * Math.tan(delta) / d.wheelbase, -rMax, rMax);
+          const k = TUNING.yawTrack * this.inertia[1] * fade * (yawRate - rDes);
+          T[0] -= k * ux; T[1] -= k * uy; T[2] -= k * uz;
+        }
+      }
     }
 
     // =================================================================================================
@@ -677,12 +756,12 @@ export class Vehicle {
     // =================================================================================================
     // 6) Collisions: obstacles (horizontal) + body vs ground.
     // =================================================================================================
-    this._collideObstacles();
     this._collideGround(wheels);
 
     // =================================================================================================
     // 7) Integrate positions.
     // =================================================================================================
+    const p0x = p.x, p0y = p.y, p0z = p.z;
     p.x += v.x * dt; p.y += v.y * dt; p.z += v.z * dt;
     {
       const q = this.quaternion;
@@ -696,6 +775,9 @@ export class Vehicle {
       q.normalize();
     }
 
+    // Obstacles (walls, traffic, other players): swept from the old to the new position.
+    this._collideObstacles(p0x, p0y, p0z, dt);
+
     // ---- gearbox logic (auto) ----
     if (this.autoShift) this._autoGearbox(thr);
 
@@ -708,9 +790,9 @@ export class Vehicle {
   // ------------------------------------------------------------------------------------------------
 
   /** world.sample into the reused out-object, tolerant of worlds that return their own object or omit fields. */
-  _sample(x, z) {
+  _sample(x, z, yHint) {
     const s = this._s;
-    const r = this.world.sample(x, z, s);
+    const r = this.world.sample(x, z, s, yHint === undefined ? Infinity : yHint);
     if (r && r !== s) {
       s.height = r.height; if (r.normal) s.normal.copy(r.normal);
       s.surface = r.surface; s.grip = r.grip; s.rolling = r.rolling;
@@ -827,46 +909,141 @@ export class Vehicle {
     return this.invMass + nx * kx + ny * ky + nz * kz;
   }
 
-  /** Obstacles via world.collide: 3 circles along the body. */
-  _collideObstacles() {
-    const world = this.world;
-    if (!world.collide) return;
+  /**
+   * Obstacles via world.collide: 3 circles along the body, swept from the previous CoM position (p0) to the new one
+   * in steps of <= SWEEP_STEP (330 km/h = 0.76 m per 120 Hz step → 3 sub-tests), so thin walls and car corners
+   * cannot be skipped. At the first touching sub-position the car is placed there, the contacts are resolved and the
+   * rest of the step's motion is replayed with the post-impact velocity (a wall scrape keeps sliding along the wall).
+   */
+  _collideObstacles(p0x, p0y, p0z, dt) {
+    this.contactKind = null;
+    if (!this.world.collide) return;
+    const p = this.position, v = this.velocity;
+    const dx = p.x - p0x, dy = p.y - p0y, dz = p.z - p0z;
+    const dist = Math.sqrt(dx * dx + dz * dz);
+    const n = dist > SWEEP_STEP ? Math.min(SWEEP_MAX, Math.ceil(dist / SWEEP_STEP)) : 1;
+    for (let k = 1; k <= n; k++) {
+      const t = k / n;
+      if (k < n) p.set(p0x + dx * t, p0y + dy * t, p0z + dz * t);
+      else p.set(p0x + dx, p0y + dy, p0z + dz);
+      if (this._contactPass()) {
+        if (k < n) {
+          const rem = (1 - t) * dt;
+          p.x += v.x * rem; p.y += v.y * rem; p.z += v.z * rem;
+          this._contactPass();
+        }
+        return;
+      }
+    }
+  }
+
+  /**
+   * One contact pass of the 3 body circles at the current position. Returns true if anything was touched.
+   * Positions: one combined push-out. Velocities: the touching circles are solved together (a few projected
+   * Gauss-Seidel iterations on accumulated normal impulses), so a car leaning on our whole flank pushes us sideways
+   * without a fake yaw spike, while a hit on one corner still spins us. Then Coulomb friction per contact.
+   */
+  _contactPass() {
+    const world = this.world, hit = this._hit, C = this._ct, kinds = this._ctKind;
     const m = this._m, p = this.position, v = this.velocity, av = this.angularVelocity;
     const r = this.colRadius;
+    let n = 0;
     for (let c = 0; c < 3; c++) {
       const z = this.colZ[c];
       _probe.set(p.x + m[6] * z, p.y + m[7] * z, p.z + m[8] * z);
-      const hit = world.collide(_probe, r, _hit);
-      if (!hit) continue;
-      let nx = hit.normal.x, nz = hit.normal.z;
-      const nl = Math.hypot(nx, nz);
-      if (!(nl > 1e-6) || !(hit.depth > 0)) continue;
+      hit.velocity.set(0, 0, 0); hit.kind = 'static'; // defaults for worlds that do not fill them
+      const h = world.collide(_probe, r, hit);
+      if (!h) continue;
+      let nx = h.normal.x, nz = h.normal.z;
+      const nl = Math.sqrt(nx * nx + nz * nz);
+      if (!(nl > 1e-6) || !(h.depth > 0)) continue;
       nx /= nl; nz /= nl;
-      const depth = Math.min(hit.depth, r * 1.5);
-      // Push out of the obstacle.
-      p.x += nx * depth; p.z += nz * depth;
-      // Contact point on the circle rim, at CoM height.
-      const rx = m[6] * z - nx * r, ry = 0, rz = m[8] * z - nz * r;
-      const vpx = v.x + (av.y * rz - av.z * ry);
-      const vpy = v.y + (av.z * rx - av.x * rz);
-      const vpz = v.z + (av.x * ry - av.y * rx);
-      const vn = vpx * nx + vpz * nz;
-      if (vn >= 0) continue;
-      const kN = this._invMassAlong(rx, ry, rz, nx, 0, nz);
-      const e = 0.2;
-      const jn = -(1 + e) * vn / kN;
-      this._applyImpulse(rx, ry, rz, nx * jn, 0, nz * jn);
-      // Friction (scrape along the barrier).
-      let tx = vpx - nx * vn, ty = vpy, tz = vpz - nz * vn;
-      const tl = Math.hypot(tx, ty, tz);
-      if (tl > 1e-4) {
-        tx /= tl; ty /= tl; tz /= tl;
-        const kT = this._invMassAlong(rx, ry, rz, tx, ty, tz);
-        const jt = Math.min(tl / kT, 0.35 * jn);
-        this._applyImpulse(rx, ry, rz, -tx * jt, -ty * jt, -tz * jt);
+      const kind = h.kind || 'static';
+      const ov = h.velocity;
+      // Contact point on the circle rim, at CoM height (horizontal impulses → pure yaw, no roll kick).
+      const rx = m[6] * z - nx * r, rz = m[8] * z - nz * r;
+      const o = n * CT_STRIDE;
+      C[o] = nx; C[o + 1] = nz; C[o + 2] = rx; C[o + 3] = rz;
+      C[o + 4] = ov ? +ov.x || 0 : 0; C[o + 5] = ov ? +ov.y || 0 : 0; C[o + 6] = ov ? +ov.z || 0 : 0;
+      C[o + 7] = this._invMassAlong(rx, 0, rz, nx, 0, nz);
+      C[o + 8] = this._relNormalVel(o);   // initial relative normal velocity
+      C[o + 9] = 0;                       // accumulated normal impulse
+      C[o + 10] = h.depth < r ? h.depth : r; // clamped: a deep overlap is resolved over a few steps, never through
+      kinds[n] = kind;
+      n++;
+    }
+    if (n === 0) return false;
+    this.contactKind = kinds[0];
+    // Push out (all circles were tested at the same pose; overlapping corrections are not applied twice).
+    {
+      let px = 0, pz = 0;
+      for (let i = 0; i < n; i++) {
+        const o = i * CT_STRIDE;
+        const rem = C[o + 10] - (px * C[o] + pz * C[o + 1]);
+        if (rem > 0) { px += C[o] * rem; pz += C[o + 1] * rem; }
       }
-      const strength = clamp((-vn - 1.0) / 14, 0, 1);
-      if (strength > 0.02) { this.impact.strength = strength; this.impact.time = this.time; }
+      p.x += px; p.z += pz;
+    }
+    // Normal impulses (target: separating at e × the approach speed; kinematic obstacle = infinite mass).
+    for (let it = 0; it < (n > 1 ? 4 : 1); it++) {
+      for (let i = 0; i < n; i++) {
+        const o = i * CT_STRIDE;
+        const vn0 = C[o + 8];
+        const e = vn0 < -1.5 ? (kinds[i] !== 'static' ? E_DYNAMIC : E_STATIC) : 0; // no bounce for slow contacts
+        const target = vn0 < 0 ? -e * vn0 : 0;
+        const vn = this._relNormalVel(o);
+        const jOld = C[o + 9];
+        const jNew = Math.max(0, jOld + (target - vn) / C[o + 7]);
+        const dj = jNew - jOld;
+        if (dj !== 0) {
+          C[o + 9] = jNew;
+          this._applyImpulse(C[o + 2], 0, C[o + 3], C[o] * dj, 0, C[o + 1] * dj);
+        }
+      }
+    }
+    // Coulomb friction against the relative sliding velocity (scrapes drag you toward the obstacle's speed).
+    for (let i = 0; i < n; i++) {
+      const o = i * CT_STRIDE;
+      const jn = C[o + 9];
+      if (jn > 0) {
+        const nx = C[o], nz = C[o + 1], rx = C[o + 2], rz = C[o + 3];
+        const vpx = v.x + av.y * rz - C[o + 4];
+        const vpy = v.y + (av.z * rx - av.x * rz) - C[o + 5];
+        const vpz = v.z - av.y * rx - C[o + 6];
+        const vn = vpx * nx + vpz * nz;
+        let tx = vpx - nx * vn, ty = vpy, tz = vpz - nz * vn;
+        const tl = Math.sqrt(tx * tx + ty * ty + tz * tz);
+        if (tl > 1e-4) {
+          tx /= tl; ty /= tl; tz /= tl;
+          const kT = this._invMassAlong(rx, 0, rz, tx, ty, tz);
+          const mu = kinds[i] !== 'static' ? MU_DYNAMIC : MU_STATIC;
+          const jt = Math.min(tl / kT, mu * jn);
+          this._applyImpulse(rx, 0, rz, -tx * jt, -ty * jt, -tz * jt);
+        }
+      }
+      if (C[o + 8] < 0) this._registerImpact(-C[o + 8], kinds[i]);
+    }
+    return true;
+  }
+
+  /** Relative normal velocity (contact point vs obstacle) of stored contact at offset o. */
+  _relNormalVel(o) {
+    const C = this._ct, v = this.velocity, av = this.angularVelocity;
+    const rx = C[o + 2], rz = C[o + 3];
+    return (v.x + av.y * rz - C[o + 4]) * C[o] + (v.z - av.y * rx - C[o + 6]) * C[o + 1];
+  }
+
+  /**
+   * Impact event for audio/fx/camera shake: strength 0..1 from the relative normal speed (≈ 0.8 at 50 km/h head-on
+   * into a wall, 1 from ~65 km/h). Rate-limited so a long scrape or a resting contact does not spam hits.
+   */
+  _registerImpact(normalSpeed, kind) {
+    const strength = clamp((normalSpeed - 1.5) / 16, 0, 1);
+    if (strength < 0.03) return;
+    const imp = this.impact;
+    const cur = this.time - imp.time < 0.3 ? imp.strength : 0;
+    if (strength > cur * 1.25 + 0.03) {
+      imp.strength = strength; imp.time = this.time; imp.speed = normalSpeed; imp.kind = kind;
     }
   }
 
@@ -886,7 +1063,7 @@ export class Vehicle {
       const rx = m[0] * k[0] + m[3] * k[1] + m[6] * k[2];
       const ry = m[1] * k[0] + m[4] * k[1] + m[7] * k[2];
       const rz = m[2] * k[0] + m[5] * k[1] + m[8] * k[2];
-      this._sample(p.x + rx, p.z + rz);
+      this._sample(p.x + rx, p.z + rz, p.y + ry + 0.3);
       const pen = (s.height - (p.y + ry)) * s.normal.y;
       if (!(pen > 0)) continue;
       const nx = s.normal.x, ny = s.normal.y, nz = s.normal.z;
@@ -907,8 +1084,7 @@ export class Vehicle {
         const jt = Math.min(tl / kT, 0.5 * jn);
         this._applyImpulse(rx, ry, rz, -tx * jt, -ty * jt, -tz * jt);
       }
-      const strength = clamp((-vn - 2) / 12, 0, 1);
-      if (strength > 0.05) { this.impact.strength = strength; this.impact.time = this.time; }
+      if (-vn > 3.5) this._registerImpact(-vn - 2, 'ground');
     }
     if (nPush > 0) {
       const k = 0.6 / nPush;
@@ -923,7 +1099,7 @@ export class Vehicle {
     if (!ok) {
       const heading = this._headingOf(this._safeQuat);
       _probe.copy(this._safePos);
-      _probe.y = this._sample(_probe.x, _probe.z).height;
+      _probe.y = this._sample(_probe.x, _probe.z, _probe.y).height;
       this.reset(_probe, heading);
       return;
     }
@@ -938,7 +1114,7 @@ export class Vehicle {
       else wh.angularVelocity = clamp(wh.angularVelocity, -500, 500);
     }
     // Never end up below the terrain at the CoM.
-    this._sample(p.x, p.z);
+    this._sample(p.x, p.z, p.y);
     if (p.y < this._s.height - 0.2) { p.y = this._s.height + 0.3; if (v.y < 0) v.y = 0; }
     // Remember a safe pose (upright, with some wheel contact).
     this._safeTimer += dt;
